@@ -1,0 +1,153 @@
+"""Command line: paper, backtest, fetch-history, compare, report, resume."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from altmomentum.backtest import run_backtest
+from altmomentum.config import load_config
+from altmomentum.dataset import load_fixture, load_history_dir
+from altmomentum.db import Database
+from altmomentum.history import fetch_history
+from altmomentum.paper import request_resume, run_paper
+from altmomentum.report import build_report, compare_runs, format_report, write_report
+from altmomentum.timeutil import parse_time
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="altmomentum", description="山寨币短线突破纸交易与回测")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    paper = sub.add_parser("paper", help="纸面交易（默认，且当前唯一交易模式）")
+    _add_config_args(paper)
+    paper.add_argument("--once", action="store_true", help="只跑一轮循环，用于试运行")
+    paper.add_argument("--reset-account", action="store_true", help="丢弃已保存的纸面账户，从配置里的初始权益重开")
+    paper.add_argument("--run-name", default="paper")
+
+    backtest = sub.add_parser("backtest", help="用 1h K 线重放策略")
+    _add_config_args(backtest)
+    source = backtest.add_mutually_exclusive_group(required=True)
+    source.add_argument("--fixture", help="离线样本 JSON，不访问交易所")
+    source.add_argument("--history", help="fetch-history 写出的目录")
+    backtest.add_argument("--run-name", default="")
+
+    fetch = sub.add_parser("fetch-history", help="从公开接口拉取并缓存 1h K 线")
+    _add_config_args(fetch)
+    fetch.add_argument("--since", required=True, help="开始时间，YYYY-MM-DD 或 ISO-8601")
+    fetch.add_argument("--out", help="缓存目录，默认用配置里的 history_dir")
+    fetch.add_argument("--max-assets", type=int, default=0, help="只下载前 N 个资产，0 表示全部")
+
+    compare = sub.add_parser("compare", help="对比回测 run_id")
+    _add_config_args(compare)
+    compare.add_argument("--run-id", action="append", default=[], help="可重复。省略则对比库里全部回测")
+    compare.add_argument("--mode", default="backtest")
+
+    report = sub.add_parser("report", help="打印并重写某次运行的报告")
+    _add_config_args(report)
+    report.add_argument("--run-id", required=True)
+
+    resume = sub.add_parser("resume", help="人工解除 max_drawdown 停开仓")
+    _add_config_args(resume)
+
+    sweep = sub.add_parser("sweep", help="用多份配置各跑一遍回测并对比")
+    sweep.add_argument("--config", action="append", required=True)
+    sweep.add_argument("--set", action="append", default=[])
+    source = sweep.add_mutually_exclusive_group(required=True)
+    source.add_argument("--fixture")
+    source.add_argument("--history")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "sweep":
+            return _sweep(args)
+        cfg = load_config(args.config, args.set)
+        if args.command == "paper":
+            return run_paper(cfg, once=args.once, reset_account=args.reset_account, name=args.run_name)
+        if args.command == "backtest":
+            return _backtest(cfg, args)
+        if args.command == "fetch-history":
+            out = args.out or cfg.runtime.history_dir
+            fetch_history(cfg, since_ms=parse_time(args.since), out_dir=out, max_assets=args.max_assets)
+            return 0
+        if args.command == "compare":
+            db = Database(cfg.runtime.db_path)
+            try:
+                print(compare_runs(db, args.run_id or None, mode=args.mode))
+            finally:
+                db.close()
+            return 0
+        if args.command == "report":
+            db = Database(cfg.runtime.db_path)
+            try:
+                payload = build_report(db, args.run_id)
+            finally:
+                db.close()
+            path = write_report(payload, cfg.runtime.report_dir)
+            print(format_report(payload))
+            print(f"报告文件: {path}")
+            return 0
+        if args.command == "resume":
+            control = request_resume(cfg)
+            print(
+                "已写入人工恢复请求 "
+                f"epoch={control['epoch']} reset_peak={control['reset_peak']}。"
+                "正在运行的纸交易下一轮会解除停开仓；若进程没在跑，下次启动时解除。"
+                "进程重启本身不会解除，除非把 drawdown_halt_cleared_by_process_start 设为 true。"
+            )
+            return 0
+    except Exception as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+def _add_config_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config", default="config/default.yaml")
+    parser.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        help="覆盖配置，例如 --set stop_pct=0.2 。可重复。不用改代码。",
+    )
+
+
+def _backtest(cfg, args) -> int:
+    if args.fixture:
+        series = load_fixture(args.fixture, cfg.strategy.tf_exec_hours, cfg.strategy.tf_regime_hours)
+    else:
+        series = load_history_dir(args.history, cfg.strategy.tf_exec_hours, cfg.strategy.tf_regime_hours)
+    report = run_backtest(cfg, series, name=args.run_name)
+    print(format_report(report))
+    print(f"报告文件: {report['report_path']}")
+    return 0
+
+
+def _sweep(args) -> int:
+    """Run several configs against the same data and print one comparison table."""
+    from altmomentum.report import compare_runs
+
+    run_ids = []
+    db_path = None
+    for config_path in args.config:
+        cfg = load_config(config_path, args.set)
+        db_path = cfg.runtime.db_path
+        if args.fixture:
+            series = load_fixture(args.fixture, cfg.strategy.tf_exec_hours, cfg.strategy.tf_regime_hours)
+        else:
+            series = load_history_dir(args.history, cfg.strategy.tf_exec_hours, cfg.strategy.tf_regime_hours)
+        report = run_backtest(cfg, series, name=config_path)
+        run_ids.append(report["run_id"])
+        print(format_report(report))
+        print(f"报告文件: {report['report_path']}")
+        print("---")
+    db = Database(db_path)
+    try:
+        print(compare_runs(db, run_ids, mode="backtest"))
+    finally:
+        db.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

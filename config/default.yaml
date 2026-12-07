@@ -1,0 +1,113 @@
+# 山寨短线追涨。参数名和当前值来自规则正文。
+# position_pct = risk_pct / stop_pct，total_risk_pct = risk_pct × max_positions。
+# 引擎按这两个公式计算，改 risk_pct 或 stop_pct 或 max_positions 即可。
+# 纸交易不需要 API key。coingecko_api_key_env 必须留空。
+
+strategy:
+  tf_regime: 4h
+  tf_exec: 1h
+  exchanges: [binance, bitget]
+  scan_period: 1d
+  scan_top_n: 30
+  stop_pct: 0.20
+  risk_pct: 0.01
+  position_pct: 0.05
+  max_positions: 3
+  total_risk_pct: 0.03
+  max_drawdown_pct: 0.15
+  slippage_pct: 0.02
+  breakout_margin_pct: 0.02
+  breakout_fail_bars: 6
+  time_stop_bars: 6
+  time_stop_min_gain: 0.05
+  trail_start_1: 0.20
+  trail_giveback_1: 0.15
+  trail_start_2: 0.40
+  trail_giveback_2: 0.10
+  swing_lookback: 7d
+  consol_retrace: 0.5
+  fib_fail: 0.618
+  rank_lookback: 24h
+  rank_min_return: 0
+  candidate_max: 10
+  observe_max: 20
+  observe_max_days: 5
+  min_volume_24h: 5000000
+  min_volume_24h_enabled: false
+  # 下面不是规则表里的变量。手续费约 0.10%；纸面权益各 1000；两边都有时用币安。
+  taker_fee_pct: 0.001
+  initial_equity_binance: 1000
+  initial_equity_bitget: 1000
+  prefer_exchange: binance
+  exclude_major_symbols: []
+  stable_symbols:
+    - USDT
+    - USDC
+    - DAI
+    - FDUSD
+    - TUSD
+    - USDE
+    - USD1
+    - PYUSD
+    - USDP
+    - GUSD
+    - FRAX
+    - LUSD
+    - USDD
+    - CRVUSD
+    - GHO
+    - USDS
+    - RLUSD
+    - USDG
+    - BUSD
+    - USDX
+    - EURC
+    - EURT
+  wrapped_symbols:
+    - WBTC
+    - WETH
+    - WBNB
+    - WSOL
+    - WBETH
+    - WSTETH
+    - STETH
+    - WEETH
+    - CBETH
+    - CBBTC
+    - RENBTC
+    - BTCB
+    - BETH
+  tokenized_stock_symbols:
+    - AAPL
+    - TSLA
+    - NVDA
+    - AMZN
+    - GOOGL
+    - GOOG
+    - META
+    - MSFT
+    - SPY
+    - QQQ
+  leveraged_token_regex: '(?:UP|DOWN|BULL|BEAR|\d+L|\d+S)$'
+  excluded_category_reasons:
+    stablecoins: stable
+    wrapped-tokens: wrapped
+    liquid-staking: wrapped
+
+runtime:
+  timezone: Asia/Shanghai
+  poll_seconds: 60
+  universe_refresh_seconds: 21600
+  max_signal_delay_seconds: 900
+  db_path: data/altmomentum.sqlite
+  log_path: logs/altmomentum.jsonl
+  cache_dir: data/cache
+  report_dir: reports
+  history_dir: data/history
+  drawdown_halt_cleared_by_process_start: false
+  reset_peak_on_resume: true
+  coingecko_base_url: https://api.coingecko.com/api/v3
+  coingecko_api_key_env: ""
+  exchanges: [binance, bitget]
+  request_timeout_seconds: 20
+  universe_file: null

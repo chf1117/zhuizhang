@@ -1,0 +1,4 @@
+# 放宽第一段移动止盈的回撤。
+extends: ../default.yaml
+strategy:
+  trail_giveback_1: 0.2

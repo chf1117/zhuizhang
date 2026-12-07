@@ -1,0 +1,41 @@
+# Ubuntu VPS: docker compose up -d
+# Host timezone can be Asia/Jakarta. The app clock is Asia/Shanghai.
+services:
+  paper:
+    build: .
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Jakarta
+      PYTHONUNBUFFERED: "1"
+      PYTHONIOENCODING: utf-8
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./reports:/app/reports
+    command: ["python", "-m", "altmomentum", "paper", "--config", "config/default.yaml"]
+
+  backtest:
+    profiles: ["backtest"]
+    build: .
+    environment:
+      TZ: Asia/Jakarta
+      PYTHONUNBUFFERED: "1"
+      PYTHONIOENCODING: utf-8
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./reports:/app/reports
+      - ./tests/fixtures:/app/tests/fixtures:ro
+    command:
+      [
+        "python",
+        "-m",
+        "altmomentum",
+        "backtest",
+        "--config",
+        "config/default.yaml",
+        "--fixture",
+        "tests/fixtures/sample_1h.json",
+      ]

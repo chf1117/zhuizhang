@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "altmomentum"
+version = "0.1.0"
+description = "Paper trader and backtest for a short-term altcoin breakout strategy."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "ccxt>=4.4.0",
+  "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+altmomentum = "altmomentum.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["altmomentum*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

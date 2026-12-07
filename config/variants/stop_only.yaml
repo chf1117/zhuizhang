@@ -1,0 +1,5 @@
+# 只改固定止损。position_pct 会按 risk_pct / stop_pct 重算。
+extends: ../default.yaml
+strategy:
+  stop_pct: 0.25
+  position_pct: 0.04
