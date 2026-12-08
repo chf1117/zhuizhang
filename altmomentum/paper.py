@@ -12,7 +12,7 @@ from altmomentum.journal import Journal
 from altmomentum.models import fresh_account
 from altmomentum.report import new_run_id
 from altmomentum.risk import resume_account
-from altmomentum.strategy import History, simulate
+from altmomentum.strategy import History, ohlcv_lookback_bars, simulate
 from altmomentum.timeutil import HOUR_MS, now_shanghai_iso
 from altmomentum.universe import UniverseBook, universe_event
 
@@ -126,7 +126,7 @@ def _cycle(cfg, db, journal, account, exchanges, book, previous_pool):
         return previous_pool
 
     needed = _scan_targets(cfg, tickers, result, account)
-    limit = cfg.strategy.swing_lookback_bars * cfg.strategy.tf_regime_hours + cfg.strategy.scan_period_hours + 8
+    limit = ohlcv_lookback_bars(cfg.strategy)
     series = {}
     for asset in needed.values():
         client = exchanges.get(asset.exchange)
@@ -148,7 +148,13 @@ def _cycle(cfg, db, journal, account, exchanges, book, previous_pool):
         asset = item["asset"]
         symbol = getattr(asset, "market_symbol", None) or getattr(asset, "display_symbol")
         histories.append(History(asset_id, symbol, asset.exchange, item["rows"]))
-    _account, events = simulate(histories, cfg.strategy, account, trade_from_ts=latest_close)
+    _account, events = simulate(
+        histories,
+        cfg.strategy,
+        account,
+        trade_from_ts=latest_close,
+        as_of_ms=now_ms,
+    )
     for event in events:
         kind = event["kind"]
         payload = {key: value for key, value in event.items() if key != "kind"}
@@ -162,11 +168,15 @@ def _cycle(cfg, db, journal, account, exchanges, book, previous_pool):
 def _scan_targets(cfg, tickers, result, account) -> dict:
     """Top scan_top_n USDT gainers, plus names already resolved or held.
 
-    Same ticker on both venues prefers Binance. A known canonical collision is dropped.
+    Same ticker on both venues prefers Binance. A known canonical collision is
+    dropped. A gainer that still has no CoinGecko id keeps an explicit
+    ``ticker:SYMBOL`` id; that fallback is not used for a collision.
     """
     strategy = cfg.strategy
     resolved = {}
+    collisions: set[str] = set()
     if result is not None:
+        collisions = set(result.collision_bases())
         for asset in result.accepted:
             resolved.setdefault(asset.display_symbol, asset)
     ranked = []
@@ -189,6 +199,8 @@ def _scan_targets(cfg, tickers, result, account) -> dict:
     ordered = sorted(by_base.items(), key=lambda item: -max(row[0] for row in item[1]))
     chosen = {}
     for base, group in ordered:
+        if base in collisions:
+            continue
         preferred = [row for row in group if row[1] == strategy.prefer_exchange]
         _gain, exchange, symbol, _base = (preferred or group)[0]
         asset = resolved.get(base)

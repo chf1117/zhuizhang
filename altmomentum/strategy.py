@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from altmomentum.bars import aggregate
+from altmomentum.bars import aggregate, select_closed_klines
 from altmomentum.config import StrategyConfig
 from altmomentum.execution import buy_cost, sell_proceeds, simulate_buy, simulate_sell
 from altmomentum.models import Account, Position, fresh_account
@@ -207,21 +207,35 @@ class _AssetView:
     regime_closes: list[tuple[int, float]]
 
 
-def _views(histories: list[History], cfg: StrategyConfig) -> list[_AssetView]:
+def ohlcv_lookback_bars(cfg: StrategyConfig) -> int:
+    """1h bars covering the 4h swing window, the daily scan, and a small buffer."""
+    return cfg.swing_lookback_bars * cfg.tf_regime_hours + cfg.scan_period_hours + 8
+
+
+def _views(histories: list[History], cfg: StrategyConfig, as_of_ms: int | None = None) -> list[_AssetView]:
     regime_ms = cfg.tf_regime_hours * HOUR_MS
     exec_ms = cfg.tf_exec_hours * HOUR_MS
+    horizon_ms = ohlcv_lookback_bars(cfg) * HOUR_MS
     views = []
     for history in histories:
+        if as_of_ms is None:
+            source_rows = history.klines
+            closed_opens = None
+        else:
+            closed_rows, in_progress = select_closed_klines(history.klines, exec_ms, as_of_ms, horizon_ms)
+            source_rows = list(closed_rows) + list(in_progress)
+            closed_opens = {int(row[0]) for row in closed_rows if row}
         rows = []
         by_open = {}
-        for row in history.klines:
+        for row in source_rows:
             ts, opened, high, low, close, volume = int(row[0]), float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5])
             item = (ts, opened, high, low, close, volume)
             by_open[ts] = item
             rows.append(item)
         rows.sort()
-        exec_closes = [(ts + exec_ms, close) for ts, _o, _h, _l, close, _v in rows]
-        bars = aggregate(rows, cfg.tf_exec_hours, cfg.tf_regime_hours)
+        decision_rows = rows if closed_opens is None else [item for item in rows if item[0] in closed_opens]
+        exec_closes = [(ts + exec_ms, close) for ts, _o, _h, _l, close, _v in decision_rows]
+        bars = aggregate(decision_rows, cfg.tf_exec_hours, cfg.tf_regime_hours)
         regime_closes = [(bar.close_ts(regime_ms), bar.close) for bar in bars]
         regimes = classify_regimes(
             [close for _ts, close in regime_closes],
@@ -230,7 +244,7 @@ def _views(histories: list[History], cfg: StrategyConfig) -> list[_AssetView]:
         )
         regime_by_close = {point.close_ts: point for point in regimes}
         views.append(
-            _AssetView(history, rows, by_open, exec_closes, regime_by_close, regime_closes)
+            _AssetView(history, decision_rows, by_open, exec_closes, regime_by_close, regime_closes)
         )
     return views
 
@@ -356,6 +370,11 @@ def _assign_pools(
 
 
 def _cap(members: list[_PoolMem], limit: int, held: set[str]) -> dict[str, _PoolMem]:
+    """Keep held names, then the highest-ranked others up to ``limit``.
+
+    An open position may sit in the pool without consuming ``candidate_max``
+    or ``observe_max``. Names that are not held still stop at ``limit``.
+    """
     ranked = sorted(members, key=lambda item: (-item.rank_return, item.asset_id))
     kept: list[_PoolMem] = []
     slots = 0
@@ -375,22 +394,33 @@ def simulate(
     cfg: StrategyConfig,
     account: Account | None = None,
     trade_from_ts: int | None = None,
+    as_of_ms: int | None = None,
 ) -> tuple[Account, list[dict]]:
-    """Replay 1h closes. Orders before ``trade_from_ts`` are not applied."""
+    """Replay 1h closes. Orders before ``trade_from_ts`` are not applied.
+
+    When ``as_of_ms`` is set, only a 1h bar that has already closed by that
+    instant can update pools, entries, exits, or equity. The open of the
+    in-progress hour may still fill the last closed bar. Bars older than the
+    swing window are ignored so a stray timestamp is not a decision time.
+    """
     if account is None:
         account = fresh_account(cfg.initial_equity_binance, cfg.initial_equity_bitget)
-    views = _views(histories, cfg)
+    views = _views(histories, cfg, as_of_ms)
     by_id = {view.history.asset_id: view for view in views}
     times = sorted({close_ts for view in views for close_ts, _close in view.exec_closes})
     events: list[dict] = []
     pools = _Pools()
     latest: dict[str, RegimePoint] = {}
     regime_ms = cfg.tf_regime_hours * HOUR_MS
-    if times:
+    # Paper replays pass trade_from_ts. The synthetic start stamp would otherwise
+    # reuse the oldest kline in the batch, including a stray historical open.
+    if times and trade_from_ts is None:
         initial = equity_event(account, {}, times[0] - HOUR_MS)
         initial["message"] = "回测起点"
         events.append(initial)
     for ts in times:
+        if as_of_ms is not None and ts > as_of_ms:
+            continue
         for view in views:
             if ts in view.regime_by_close and ts % regime_ms == 0:
                 latest[view.history.asset_id] = view.regime_by_close[ts]

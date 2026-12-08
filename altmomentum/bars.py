@@ -80,3 +80,42 @@ def index_closes(klines: list, source_hours: int) -> dict[int, float]:
     for ts, _o, _h, _l, close, _v in normalize_klines(klines):
         out[ts + source_ms] = close
     return out
+
+
+def select_closed_klines(
+    klines: list,
+    bar_ms: int,
+    as_of_ms: int | None,
+    horizon_ms: int | None = None,
+) -> tuple[list, list]:
+    """Split klines into closed bars and the bar that has started but not closed.
+
+    A 1h decision may use only a bar whose close time (``open + bar_ms``) is at
+    or before ``as_of_ms``. The in-progress bar is returned separately so its
+    open can fill that decision; its close is not a close. Rows older than
+    ``horizon_ms`` before ``as_of_ms`` are dropped so a stray timestamp cannot
+    join the decision clock. ``as_of_ms is None`` keeps the input unchanged for
+    a historical replay.
+    """
+    if as_of_ms is None:
+        return list(klines), []
+    if bar_ms <= 0:
+        raise ValueError("K 线周期必须为正")
+    floor = None if horizon_ms is None else as_of_ms - horizon_ms
+    closed: list = []
+    in_progress: list = []
+    for row in klines:
+        if not row:
+            continue
+        open_ts = int(row[0])
+        if open_ts % bar_ms != 0:
+            continue
+        close_ts = open_ts + bar_ms
+        if close_ts > as_of_ms:
+            if open_ts <= as_of_ms:
+                in_progress.append(row)
+            continue
+        if floor is not None and close_ts < floor:
+            continue
+        closed.append(row)
+    return closed, in_progress
