@@ -11,7 +11,15 @@ from altmomentum.dataset import load_fixture, load_history_dir
 from altmomentum.db import Database
 from altmomentum.history import fetch_history
 from altmomentum.paper import request_resume, run_paper
-from altmomentum.report import build_report, compare_runs, format_report, write_report
+from altmomentum.report import (
+    build_report,
+    compare_runs,
+    format_report,
+    render_run_markdown,
+    select_run_id,
+    write_markdown_file,
+    write_report,
+)
 from altmomentum.timeutil import parse_time
 
 
@@ -43,9 +51,11 @@ def main(argv: list[str] | None = None) -> int:
     compare.add_argument("--run-id", action="append", default=[], help="可重复。省略则对比库里全部回测")
     compare.add_argument("--mode", default="backtest")
 
-    report = sub.add_parser("report", help="打印并重写某次运行的报告")
+    report = sub.add_parser("report", help="读取 SQLite，写成 Markdown 交易报告")
     _add_config_args(report)
-    report.add_argument("--run-id", required=True)
+    report.add_argument("--run-id", default="", help="省略则优先用纸面账户当前 run，否则用最近一次运行")
+    report.add_argument("--out", default="", help="Markdown 文件或目录，默认写到 report_dir/<run_id>.md")
+    report.add_argument("--stdout", action="store_true", help="同时把 Markdown 打到标准输出")
 
     resume = sub.add_parser("resume", help="人工解除 max_drawdown 停开仓")
     _add_config_args(resume)
@@ -80,12 +90,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "report":
             db = Database(cfg.runtime.db_path)
             try:
-                payload = build_report(db, args.run_id)
+                run_id = select_run_id(db, args.run_id or None)
+                payload = build_report(db, run_id)
+                markdown = render_run_markdown(db, run_id)
             finally:
                 db.close()
-            path = write_report(payload, cfg.runtime.report_dir)
-            print(format_report(payload))
-            print(f"报告文件: {path}")
+            json_path = write_report(payload, cfg.runtime.report_dir)
+            md_path = write_markdown_file(markdown, args.out or cfg.runtime.report_dir, run_id)
+            print(f"报告文件: {md_path}")
+            print(f"JSON: {json_path}")
+            if args.stdout:
+                print(markdown)
             return 0
         if args.command == "resume":
             control = request_resume(cfg)
