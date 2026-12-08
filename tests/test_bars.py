@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from altmomentum.bars import aggregate
+from altmomentum.bars import aggregate, select_closed_klines
 from altmomentum.timeutil import HOUR_MS
 
 
@@ -36,6 +36,18 @@ def test_next_bucket_starts_at_utc_four_hour_boundary():
     rows = [_row(h, 10, 10, 10, 10) for h in range(8)]
     bars = aggregate(rows, 1, 4)
     assert [bar.ts for bar in bars] == [0, 4 * HOUR_MS]
+
+
+def test_select_closed_klines_drops_unfinished_and_stray_opens():
+    as_of = 10 * HOUR_MS + 30 * 60 * 1000
+    rows = [_row(h, 1, 1, 1, 1) for h in range(11)]
+    rows.append(_row(-400 * 24, 9, 9, 9, 9))
+    closed, in_progress = select_closed_klines(rows, HOUR_MS, as_of, horizon_ms=48 * HOUR_MS)
+    assert [row[0] for row in closed] == [h * HOUR_MS for h in range(10)]
+    assert [row[0] for row in in_progress] == [10 * HOUR_MS]
+    untouched, none_open = select_closed_klines(rows, HOUR_MS, None, horizon_ms=48 * HOUR_MS)
+    assert untouched == rows
+    assert none_open == []
 
 
 def test_misaligned_open_is_ignored():

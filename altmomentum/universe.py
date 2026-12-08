@@ -18,11 +18,69 @@ from altmomentum.identity import (
     Rejection,
     ResolveResult,
     ResolvedAsset,
+    _norm_addr,
+    build_contract_index,
     resolve_universe,
 )
 from altmomentum.timeutil import now_shanghai_iso
 
 CACHE_NAME = "universe.json"
+
+
+def parse_coin_list(rows: list[dict]) -> dict[str, CoinInfo]:
+    """Full CoinGecko catalog: id, symbol, and platform contracts. Rank is filled later."""
+    coins: dict[str, CoinInfo] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        asset_id = str(row.get("id") or "")
+        if not asset_id:
+            continue
+        contracts: set[str] = set()
+        platforms = row.get("platforms") or {}
+        if isinstance(platforms, dict):
+            for addr in platforms.values():
+                text = _norm_addr(str(addr or ""))
+                if text:
+                    contracts.add(text)
+        coins[asset_id] = CoinInfo(
+            asset_id=asset_id,
+            symbol=str(row.get("symbol") or "").upper(),
+            name=str(row.get("name") or asset_id),
+            market_cap_rank=None,
+            contracts=tuple(sorted(contracts)),
+        )
+    return coins
+
+
+def overlay_markets(coins: dict[str, CoinInfo], rows: list[dict]) -> dict[str, CoinInfo]:
+    """Attach market-cap rank from ``/coins/markets`` without dropping contracts."""
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        asset_id = str(row.get("id") or "")
+        if not asset_id:
+            continue
+        rank_raw = row.get("market_cap_rank")
+        rank = int(rank_raw) if rank_raw else None
+        existing = coins.get(asset_id)
+        if existing is None:
+            coins[asset_id] = CoinInfo(
+                asset_id=asset_id,
+                symbol=str(row.get("symbol") or "").upper(),
+                name=str(row.get("name") or asset_id),
+                market_cap_rank=rank,
+            )
+            continue
+        coins[asset_id] = CoinInfo(
+            asset_id=existing.asset_id,
+            symbol=existing.symbol or str(row.get("symbol") or "").upper(),
+            name=existing.name or str(row.get("name") or existing.asset_id),
+            market_cap_rank=rank if rank is not None else existing.market_cap_rank,
+            categories=existing.categories,
+            contracts=existing.contracts,
+        )
+    return coins
 
 
 def parse_markets(rows: list[dict]) -> dict[str, CoinInfo]:
@@ -40,19 +98,6 @@ def parse_markets(rows: list[dict]) -> dict[str, CoinInfo]:
             categories=tuple(row.get("categories") or ()),
         )
     return coins
-
-
-def parse_platform_index(rows: list[dict]) -> dict[str, set[str]]:
-    index: dict[str, set[str]] = {}
-    for row in rows:
-        asset_id = str(row.get("id") or "")
-        if not asset_id:
-            continue
-        for addr in (row.get("platforms") or {}).values():
-            text = str(addr or "").strip().lower()
-            if text:
-                index.setdefault(text, set()).add(asset_id)
-    return index
 
 
 def parse_ticker_links(payload: dict, exchange: str) -> dict[tuple[str, str], set[str]]:
@@ -76,7 +121,9 @@ def parse_bitget_contracts(payload: dict) -> dict[str, set[str]]:
         if not base:
             continue
         for chain in row.get("chains") or []:
-            addr = str(chain.get("contractAddress") or "").strip().lower()
+            addr = str(
+                chain.get("contractAddress") or chain.get("contract") or chain.get("tokenAddress") or ""
+            ).strip().lower()
             if addr:
                 out.setdefault(base, set()).add(addr)
     return out
@@ -98,7 +145,13 @@ def parse_binance_contracts(payload: dict) -> dict[str, set[str]]:
         for chain in networks:
             if not isinstance(chain, dict):
                 continue
-            addr = str(chain.get("contractAddress") or chain.get("contract") or "").strip().lower()
+            addr = str(
+                chain.get("contractAddress")
+                or chain.get("contract")
+                or chain.get("tokenAddress")
+                or chain.get("address")
+                or ""
+            ).strip().lower()
             if addr:
                 out.setdefault(base, set()).add(addr)
     return out
@@ -252,19 +305,28 @@ class UniverseBook:
         headers = coingecko_headers(cfg.runtime.coingecko_api_key_env)
         timeout = cfg.runtime.request_timeout_seconds
         base = cfg.runtime.coingecko_base_url
+        listed = get_json(
+            f"{base}/coins/list?include_platform=true",
+            timeout=max(timeout, 60),
+            headers=headers,
+        )
+        coins = parse_coin_list(listed if isinstance(listed, list) else [])
         markets = get_json(
             f"{base}/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page=1&sparkline=false",
             timeout=timeout,
             headers=headers,
         )
-        coins = parse_markets(markets if isinstance(markets, list) else [])
-        platforms = get_json(f"{base}/coins/list?include_platform=true", timeout=timeout, headers=headers)
-        contract_index = parse_platform_index(platforms if isinstance(platforms, list) else [])
+        market_rows = markets if isinstance(markets, list) else []
+        if coins:
+            overlay_markets(coins, market_rows)
+        else:
+            coins = parse_markets(market_rows)
+        contract_index = build_contract_index(coins)
         members = self._category_members(coins, headers)
         coins = with_categories(coins, members)
         ticker_links: dict[tuple[str, str], set[str]] = {}
         for exchange in cfg.runtime.exchanges:
-            ticker_links.update(self._exchange_ticker_links(exchange, list(coins), headers))
+            ticker_links.update(self._exchange_ticker_links(exchange, headers))
         by_base = self._exchange_contracts(cfg.runtime.exchanges, timeout)
         attached = attach_contracts(listings, by_base)
         return resolve_universe(attached, coins, ticker_links, cfg.strategy, contract_index)
@@ -299,35 +361,31 @@ class UniverseBook:
             time.sleep(1.2)
         return members
 
-    def _exchange_ticker_links(
-        self, exchange: str, coin_ids: list[str], headers: dict[str, str]
-    ) -> dict[tuple[str, str], set[str]]:
+    def _exchange_ticker_links(self, exchange: str, headers: dict[str, str]) -> dict[tuple[str, str], set[str]]:
+        """Map (exchange, base) → CoinGecko ids from the public ticker pages.
+
+        Pages are volume-sorted and capped. Contracts and a unique symbol cover
+        names that fall off the end of this list. Asking only for the top market
+        cap ids missed the alts this strategy actually trades.
+        """
         links: dict[tuple[str, str], set[str]] = {}
         base = self.cfg.runtime.coingecko_base_url
         timeout = self.cfg.runtime.request_timeout_seconds
-        ids = list(coin_ids)
-        # Chunk so the canonical id comes from the exchange ticker map, not the symbol.
-        for start in range(0, len(ids), 40):
-            chunk = ",".join(ids[start : start + 40])
-            page = 1
-            while page <= 10:
-                url = f"{base}/exchanges/{exchange}/tickers?coin_ids={chunk}&page={page}&order=volume_desc"
-                try:
-                    payload = get_json(url, timeout=timeout, headers=headers)
-                except Exception:
-                    break
-                if not isinstance(payload, dict):
-                    break
-                page_links = parse_ticker_links(payload, exchange)
-                if not page_links and page > 1:
-                    break
-                for key, values in page_links.items():
-                    links.setdefault(key, set()).update(values)
-                tickers = payload.get("tickers") or []
-                if len(tickers) < 100:
-                    break
-                page += 1
-                time.sleep(1.2)
+        for page in range(1, 13):
+            url = f"{base}/exchanges/{exchange}/tickers?page={page}&order=volume_desc"
+            try:
+                payload = get_json(url, timeout=timeout, headers=headers)
+            except Exception:
+                break
+            if not isinstance(payload, dict):
+                break
+            tickers = payload.get("tickers") or []
+            if not tickers:
+                break
+            for key, values in parse_ticker_links(payload, exchange).items():
+                links.setdefault(key, set()).update(values)
+            if len(tickers) < 100:
+                break
             time.sleep(1.2)
         return links
 
