@@ -126,10 +126,23 @@ python -m altmomentum sweep \
 
 ```bash
 python -m altmomentum compare --config config/default.yaml --run-id <run_id> --run-id <另一个>
-python -m altmomentum report --config config/default.yaml --run-id <run_id>
 ```
 
 列表型参数（黑名单）请改 YAML，`--set` 只覆盖字符串、数字和布尔值。
+
+## 交易报告
+
+从 SQLite 里已经记下的成交、权益曲线和纸面账户状态写一份 Markdown，供人工核对。不重新撮合，也不补造成交。省略 `--run-id` 时，优先用纸面账户当前的 run；没有纸面账户就用最近一次运行。
+
+```bash
+python -m altmomentum report --config config/default.yaml
+python -m altmomentum report --config config/default.yaml --run-id <run_id>
+python -m altmomentum report --config config/default.yaml --stdout
+```
+
+默认文件是 `reports/<run_id>.md`，`--out` 可以改成别的文件或目录。同一目录仍会更新 `<run_id>.json`。正文时间都是 Asia/Shanghai，形如 `2026-12-08 13:00 +08`，不写裸的 UTC。
+
+报告分三段：运行摘要（起始权益、最新权益、峰值权益、最大回撤、已平仓笔数、胜率、盈利因子、平均盈利与平均亏损、已实现盈亏、出场原因笔数、平均持仓小时、未平仓笔数和未实现盈亏）、已平仓表、未平仓表。未实现盈亏只用纸面账户里记下的最新价；没有最新价就留空为 `N/A`。
 
 ## 日志和数据库
 
@@ -151,7 +164,7 @@ sqlite3 data/altmomentum.sqlite "SELECT symbol, exchange, entry_price, exit_pric
 python -m pytest
 ```
 
-覆盖 4h 拼接、身份（含 RAIN 简称冲突）、状态机、买入滑点、卖出必成、仓位和回撤停开仓，以及样本回测。
+覆盖 4h 拼接、身份（含 RAIN 简称冲突）、状态机、买入滑点、卖出必成、仓位和回撤停开仓、样本回测，以及交易报告的摘要、时区和 Markdown。
 
 ## 规则上的歧义
 
