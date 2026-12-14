@@ -167,18 +167,34 @@ class Database:
         self.conn.execute(
             """
             UPDATE trades SET
-                exit_ts = ?, exit_price = ?, sell_fee = ?, pnl = ?, pnl_pct = ?,
+                exit_ts = ?, exit_price = ?, qty = ?, sell_fee = ?, pnl = ?, pnl_pct = ?,
                 exit_reason = ?, status = 'closed'
             WHERE id = ?
             """,
             (
                 _ts(payload["exit_ts"]),
                 payload["exit_price"],
+                payload.get("qty"),
                 payload.get("sell_fee", 0.0),
                 payload.get("pnl"),
                 payload.get("pnl_pct"),
                 payload.get("exit_reason"),
                 row["id"],
+            ),
+        )
+
+    def apply_partial(self, run_id: str, payload: dict) -> None:
+        """Shrink the open row to the remainder. The close books the full round trip."""
+        self.conn.execute(
+            """
+            UPDATE trades SET qty = ?, buy_fee = ?
+            WHERE run_id = ? AND asset_id = ? AND status = 'open'
+            """,
+            (
+                payload.get("qty_remaining"),
+                payload.get("buy_fee_remaining"),
+                run_id,
+                payload["asset_id"],
             ),
         )
 
@@ -280,10 +296,12 @@ def persist_events(db: Database, run_id: str, events: list[dict]) -> None:
         db.insert_event(run_id, ts, kind, payload)
         if kind == "trade_open":
             db.open_trade(run_id, payload)
+        elif kind == "trade_partial":
+            db.apply_partial(run_id, payload)
         elif kind == "trade_closed":
             db.close_trade(run_id, payload)
         elif kind == "equity":
             db.add_equity(run_id, payload)
-        if kind in {"fill", "state", "error", "trade_closed"}:
+        if kind in {"fill", "state", "error", "trade_closed", "trade_partial"}:
             notify({"kind": kind, "ts": ts, **payload})
     db.commit()

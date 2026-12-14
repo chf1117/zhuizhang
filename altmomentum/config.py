@@ -46,7 +46,7 @@ RULE_PARAMETER_NAMES = (
     "min_volume_24h_enabled",
 )
 
-STRATEGY_KEYS = RULE_PARAMETER_NAMES + (
+_SHARED_IMPL_KEYS = (
     "taker_fee_pct",
     "initial_equity_binance",
     "initial_equity_bitget",
@@ -58,6 +58,41 @@ STRATEGY_KEYS = RULE_PARAMETER_NAMES + (
     "leveraged_token_regex",
     "excluded_category_reasons",
 )
+
+# breakout_v0 yaml must match this set. position_pct and total_risk_pct are
+# rewritten from risk_pct, stop_pct, and max_positions.
+V0_STRATEGY_KEYS = ("strategy_id",) + RULE_PARAMETER_NAMES + _SHARED_IMPL_KEYS
+
+V11_PARAMETER_NAMES = (
+    "strategy_id",
+    "tf_regime",
+    "tf_exec",
+    "exchanges",
+    "scan_period",
+    "scan_top_n",
+    "stop_pct",
+    "position_pct",
+    "max_positions",
+    "max_drawdown_pct",
+    "slippage_pct",
+    "volume_multiple",
+    "consol_min_bars",
+    "consol_max_bars",
+    "slight_rise_pct",
+    "flat_floor_pct",
+    "max_extension_pct",
+    "max_buy_bar_return",
+    "breakeven_trigger_pct",
+    "partial_trigger_pct",
+    "partial_fraction",
+    "trail_giveback_pct",
+    "trail_tighten_trigger_pct",
+    "trail_tight_giveback_pct",
+    "time_exit_hours",
+    "setup_lookback",
+)
+
+V11_STRATEGY_KEYS = V11_PARAMETER_NAMES + _SHARED_IMPL_KEYS + ("etf_symbols",)
 
 RUNTIME_KEYS = (
     "timezone",
@@ -135,9 +170,33 @@ class StrategyConfig:
     swing_lookback_bars: int = 42
     rank_lookback_bars: int = 6
     time_stop_exec_bars: int = 24
+    strategy_id: str = "breakout_v0"
+    volume_multiple: float = 2.0
+    consol_min_bars: int = 6
+    consol_max_bars: int = 48
+    slight_rise_pct: float = 0.12
+    flat_floor_pct: float = -0.03
+    max_extension_pct: float = 0.25
+    max_buy_bar_return: float = 0.15
+    breakeven_trigger_pct: float = 0.20
+    partial_trigger_pct: float = 0.40
+    partial_fraction: float = 0.5
+    trail_giveback_pct: float = 0.20
+    trail_tighten_trigger_pct: float = 0.50
+    trail_tight_giveback_pct: float = 0.15
+    time_exit_hours: int = 120
+    setup_lookback: str = "14d"
+    setup_lookback_bars: int = 336
+    etf_symbols: frozenset[str] = field(default_factory=frozenset)
 
     def to_public_dict(self) -> dict:
+        if self.strategy_id == "v1.1":
+            return self._public_v11()
+        return self._public_v0()
+
+    def _public_v0(self) -> dict:
         return {
+            "strategy_id": self.strategy_id,
             "tf_regime": self.tf_regime,
             "tf_exec": self.tf_exec,
             "exchanges": list(self.exchanges),
@@ -176,6 +235,48 @@ class StrategyConfig:
             "stable_symbols": sorted(self.stable_symbols),
             "wrapped_symbols": sorted(self.wrapped_symbols),
             "tokenized_stock_symbols": sorted(self.tokenized_stock_symbols),
+            "leveraged_token_regex": self.leveraged_token_regex,
+            "excluded_category_reasons": dict(sorted(self.excluded_category_reasons.items())),
+        }
+
+    def _public_v11(self) -> dict:
+        return {
+            "strategy_id": "v1.1",
+            "tf_regime": self.tf_regime,
+            "tf_exec": self.tf_exec,
+            "exchanges": list(self.exchanges),
+            "scan_period": self.scan_period,
+            "scan_top_n": self.scan_top_n,
+            "stop_pct": self.stop_pct,
+            "position_pct": self.position_pct,
+            "max_positions": self.max_positions,
+            "max_gross_pct": self.position_pct * self.max_positions,
+            "max_drawdown_pct": self.max_drawdown_pct,
+            "slippage_pct": self.slippage_pct,
+            "volume_multiple": self.volume_multiple,
+            "consol_min_bars": self.consol_min_bars,
+            "consol_max_bars": self.consol_max_bars,
+            "slight_rise_pct": self.slight_rise_pct,
+            "flat_floor_pct": self.flat_floor_pct,
+            "max_extension_pct": self.max_extension_pct,
+            "max_buy_bar_return": self.max_buy_bar_return,
+            "breakeven_trigger_pct": self.breakeven_trigger_pct,
+            "partial_trigger_pct": self.partial_trigger_pct,
+            "partial_fraction": self.partial_fraction,
+            "trail_giveback_pct": self.trail_giveback_pct,
+            "trail_tighten_trigger_pct": self.trail_tighten_trigger_pct,
+            "trail_tight_giveback_pct": self.trail_tight_giveback_pct,
+            "time_exit_hours": self.time_exit_hours,
+            "setup_lookback": self.setup_lookback,
+            "taker_fee_pct": self.taker_fee_pct,
+            "initial_equity_binance": self.initial_equity_binance,
+            "initial_equity_bitget": self.initial_equity_bitget,
+            "prefer_exchange": self.prefer_exchange,
+            "exclude_major_symbols": sorted(self.exclude_major_symbols),
+            "stable_symbols": sorted(self.stable_symbols),
+            "wrapped_symbols": sorted(self.wrapped_symbols),
+            "tokenized_stock_symbols": sorted(self.tokenized_stock_symbols),
+            "etf_symbols": sorted(self.etf_symbols),
             "leveraged_token_regex": self.leveraged_token_regex,
             "excluded_category_reasons": dict(sorted(self.excluded_category_reasons.items())),
         }
@@ -258,12 +359,26 @@ def _as_bool(value: object) -> bool:
 
 
 def strategy_from_dict(raw: dict) -> StrategyConfig:
-    _require(raw, STRATEGY_KEYS, "strategy")
+    strategy_id = str(raw.get("strategy_id") or "")
+    if strategy_id == "v1.1":
+        return _strategy_v11(raw)
+    if strategy_id == "breakout_v0":
+        return _strategy_v0(raw)
+    raise ValueError("strategy.strategy_id 必须是 v1.1 或 breakout_v0")
+
+
+def _compile_leveraged(raw: dict) -> tuple[str, re.Pattern[str]]:
     regex_text = str(raw["leveraged_token_regex"])
     try:
         compiled = re.compile(regex_text)
     except re.error as exc:
         raise ValueError(f"leveraged_token_regex 无法编译: {exc}") from exc
+    return regex_text, compiled
+
+
+def _strategy_v0(raw: dict) -> StrategyConfig:
+    _require(raw, V0_STRATEGY_KEYS, "strategy")
+    regex_text, compiled = _compile_leveraged(raw)
     regime_h = _parse_period(raw["tf_regime"])
     exec_h = _parse_period(raw["tf_exec"])
     scan_h = _parse_period(raw["scan_period"])
@@ -277,6 +392,7 @@ def strategy_from_dict(raw: dict) -> StrategyConfig:
     position_pct = risk_pct / stop_pct
     total_risk_pct = risk_pct * max_positions
     cfg = StrategyConfig(
+        strategy_id="breakout_v0",
         tf_regime=str(raw["tf_regime"]),
         tf_exec=str(raw["tf_exec"]),
         exchanges=tuple(str(x).lower() for x in raw["exchanges"]),
@@ -329,20 +445,98 @@ def strategy_from_dict(raw: dict) -> StrategyConfig:
     return cfg
 
 
+def _strategy_v11(raw: dict) -> StrategyConfig:
+    _require(raw, V11_STRATEGY_KEYS, "strategy")
+    regex_text, compiled = _compile_leveraged(raw)
+    regime_h = _parse_period(raw["tf_regime"])
+    exec_h = _parse_period(raw["tf_exec"])
+    scan_h = _parse_period(raw["scan_period"])
+    setup_h = _parse_period(raw["setup_lookback"])
+    if regime_h % exec_h != 0:
+        raise ValueError("tf_regime 必须是 tf_exec 的整数倍")
+    stop_pct = float(raw["stop_pct"])
+    max_positions = int(raw["max_positions"])
+    position_pct = float(raw["position_pct"])
+    cfg = StrategyConfig(
+        strategy_id="v1.1",
+        tf_regime=str(raw["tf_regime"]),
+        tf_exec=str(raw["tf_exec"]),
+        exchanges=tuple(str(x).lower() for x in raw["exchanges"]),
+        scan_period=str(raw["scan_period"]),
+        scan_top_n=int(raw["scan_top_n"]),
+        stop_pct=stop_pct,
+        risk_pct=0.0,
+        position_pct=position_pct,
+        max_positions=max_positions,
+        total_risk_pct=position_pct * max_positions,
+        max_drawdown_pct=float(raw["max_drawdown_pct"]),
+        slippage_pct=float(raw["slippage_pct"]),
+        breakout_margin_pct=0.0,
+        breakout_fail_bars=1,
+        time_stop_bars=1,
+        time_stop_min_gain=0.0,
+        trail_start_1=0.0,
+        trail_giveback_1=0.0,
+        trail_start_2=0.0,
+        trail_giveback_2=0.0,
+        swing_lookback="0h",
+        consol_retrace=0.0,
+        fib_fail=0.0,
+        rank_lookback="0h",
+        rank_min_return=0.0,
+        candidate_max=0,
+        observe_max=0,
+        observe_max_days=0,
+        min_volume_24h=0.0,
+        min_volume_24h_enabled=False,
+        taker_fee_pct=float(raw["taker_fee_pct"]),
+        initial_equity_binance=float(raw["initial_equity_binance"]),
+        initial_equity_bitget=float(raw["initial_equity_bitget"]),
+        prefer_exchange=str(raw["prefer_exchange"]).strip().lower(),
+        exclude_major_symbols=_upper_set(raw["exclude_major_symbols"]),
+        stable_symbols=_upper_set(raw["stable_symbols"]),
+        wrapped_symbols=_upper_set(raw["wrapped_symbols"]),
+        tokenized_stock_symbols=_upper_set(raw["tokenized_stock_symbols"]),
+        leveraged_token_regex=regex_text,
+        excluded_category_reasons={str(k): str(v) for k, v in dict(raw["excluded_category_reasons"]).items()},
+        leveraged_regex=compiled,
+        tf_regime_hours=regime_h,
+        tf_exec_hours=exec_h,
+        scan_period_hours=scan_h,
+        swing_lookback_bars=1,
+        rank_lookback_bars=1,
+        time_stop_exec_bars=1,
+        volume_multiple=float(raw["volume_multiple"]),
+        consol_min_bars=int(raw["consol_min_bars"]),
+        consol_max_bars=int(raw["consol_max_bars"]),
+        slight_rise_pct=float(raw["slight_rise_pct"]),
+        flat_floor_pct=float(raw["flat_floor_pct"]),
+        max_extension_pct=float(raw["max_extension_pct"]),
+        max_buy_bar_return=float(raw["max_buy_bar_return"]),
+        breakeven_trigger_pct=float(raw["breakeven_trigger_pct"]),
+        partial_trigger_pct=float(raw["partial_trigger_pct"]),
+        partial_fraction=float(raw["partial_fraction"]),
+        trail_giveback_pct=float(raw["trail_giveback_pct"]),
+        trail_tighten_trigger_pct=float(raw["trail_tighten_trigger_pct"]),
+        trail_tight_giveback_pct=float(raw["trail_tight_giveback_pct"]),
+        time_exit_hours=int(raw["time_exit_hours"]),
+        setup_lookback=str(raw["setup_lookback"]),
+        setup_lookback_bars=setup_h // exec_h,
+        etf_symbols=_upper_set(raw["etf_symbols"]),
+    )
+    _validate_strategy(cfg)
+    return cfg
+
+
 def _validate_strategy(cfg: StrategyConfig) -> None:
     if not 0 < cfg.stop_pct < 1:
         raise ValueError("stop_pct 必须在 (0, 1) 内")
-    if cfg.risk_pct <= 0:
-        raise ValueError("risk_pct 必须为正")
-    # position_pct and total_risk_pct are exports of the formula, not independent knobs.
     if cfg.max_positions < 1:
         raise ValueError("max_positions 至少为 1")
     if not 0 < cfg.max_drawdown_pct < 1:
         raise ValueError("max_drawdown_pct 必须在 (0, 1) 内")
     if cfg.slippage_pct < 0 or cfg.taker_fee_pct < 0:
         raise ValueError("滑点和手续费不能为负")
-    if cfg.breakout_fail_bars < 1 or cfg.time_stop_bars < 1:
-        raise ValueError("breakout_fail_bars 和 time_stop_bars 至少为 1")
     if cfg.initial_equity_binance <= 0 or cfg.initial_equity_bitget <= 0:
         raise ValueError("两个交易所的初始纸面权益必须为正")
     if cfg.prefer_exchange not in set(cfg.exchanges):
@@ -350,6 +544,35 @@ def _validate_strategy(cfg: StrategyConfig) -> None:
     allowed = {"binance", "okx", "bybit", "bitget"}
     if any(name not in allowed for name in cfg.exchanges):
         raise ValueError(f"exchanges 只能包含 {sorted(allowed)}")
+    if cfg.strategy_id == "breakout_v0":
+        if cfg.risk_pct <= 0:
+            raise ValueError("risk_pct 必须为正")
+        if cfg.breakout_fail_bars < 1 or cfg.time_stop_bars < 1:
+            raise ValueError("breakout_fail_bars 和 time_stop_bars 至少为 1")
+        return
+    if not 0 < cfg.position_pct <= 1:
+        raise ValueError("position_pct 必须在 (0, 1] 内")
+    if cfg.volume_multiple < 1:
+        raise ValueError("volume_multiple 至少为 1")
+    if cfg.consol_min_bars < 2 or cfg.consol_max_bars < cfg.consol_min_bars:
+        raise ValueError("consol_min_bars 至少为 2，且不能大于 consol_max_bars")
+    if not -0.5 < cfg.flat_floor_pct < cfg.slight_rise_pct < 1:
+        raise ValueError("flat_floor_pct 必须小于 slight_rise_pct，且微涨幅度小于 1")
+    for name, value in (
+        ("max_extension_pct", cfg.max_extension_pct),
+        ("max_buy_bar_return", cfg.max_buy_bar_return),
+        ("breakeven_trigger_pct", cfg.breakeven_trigger_pct),
+        ("partial_trigger_pct", cfg.partial_trigger_pct),
+        ("trail_giveback_pct", cfg.trail_giveback_pct),
+        ("trail_tighten_trigger_pct", cfg.trail_tighten_trigger_pct),
+        ("trail_tight_giveback_pct", cfg.trail_tight_giveback_pct),
+    ):
+        if not 0 < value < 2:
+            raise ValueError(f"{name} 必须在 (0, 2) 内")
+    if not 0 < cfg.partial_fraction < 1:
+        raise ValueError("partial_fraction 必须在 (0, 1) 内")
+    if cfg.time_exit_hours < 1 or cfg.setup_lookback_bars < cfg.consol_min_bars:
+        raise ValueError("time_exit_hours 与 setup_lookback 必须盖住盘整窗口")
 
 
 def runtime_from_dict(raw: dict) -> RuntimeConfig:

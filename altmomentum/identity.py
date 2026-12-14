@@ -18,6 +18,8 @@ split out yet.
 
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass, field
 
 from altmomentum.config import StrategyConfig
@@ -128,6 +130,13 @@ def exclusion_reason(coin: CoinInfo, cfg: StrategyConfig) -> str | None:
         return "leveraged"
     if symbol in cfg.tokenized_stock_symbols:
         return "tokenized_stock"
+    if symbol in cfg.etf_symbols:
+        return "etf"
+    name = coin.name.lower()
+    if "tokenized" in name:
+        return "tokenized_stock"
+    if re.search(r"\betf\b", name):
+        return "etf"
     categories = set(coin.categories)
     for category, reason in cfg.excluded_category_reasons.items():
         if category in categories:

@@ -15,7 +15,7 @@ from altmomentum.dataset import load_fixture
 from altmomentum.execution import simulate_sell
 from altmomentum.models import Position, fresh_account
 from altmomentum.risk import apply_drawdown, position_fraction, resume_account, size_qty
-from altmomentum.strategy import (
+from altmomentum.legacy_breakout import (
     CANDIDATE_STATES,
     History,
     _cap,
@@ -31,12 +31,18 @@ from altmomentum.timeutil import HOUR_MS, SHANGHAI, now_shanghai, to_shanghai_is
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.fixture
+def strategy():
+    """The backed-up breakout rules, not the live v1.1 config."""
+    return load_config(ROOT / "config" / "legacy" / "breakout.yaml").strategy
+
+
 def test_shanghai_clock():
     assert now_shanghai().utcoffset() == timedelta(hours=8)
 
 
-def test_default_yaml_matches_the_rules_file():
-    raw = yaml.safe_load((ROOT / "config" / "default.yaml").read_text(encoding="utf-8"))
+def test_legacy_yaml_matches_the_breakout_rules_file():
+    raw = yaml.safe_load((ROOT / "config" / "legacy" / "breakout.yaml").read_text(encoding="utf-8"))
     strategy = raw["strategy"]
     for name in RULE_PARAMETER_NAMES:
         assert name in strategy
@@ -71,7 +77,7 @@ def test_default_yaml_matches_the_rules_file():
     assert strategy["rank_lookback"] == "24h"
     assert strategy["exchanges"] == ["binance", "bitget"]
     assert "take_profit_pct" not in strategy
-    loaded = load_config(ROOT / "config" / "default.yaml")
+    loaded = load_config(ROOT / "config" / "legacy" / "breakout.yaml")
     assert loaded.strategy.position_pct == pytest.approx(loaded.strategy.risk_pct / loaded.strategy.stop_pct)
     assert loaded.strategy.time_stop_exec_bars == 24
     assert loaded.strategy.swing_lookback_bars == 42

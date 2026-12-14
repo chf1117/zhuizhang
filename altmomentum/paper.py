@@ -125,7 +125,10 @@ def _cycle(cfg, db, journal, account, exchanges, book, previous_pool):
         db.save_paper_account(account)
         return previous_pool
 
-    needed = _scan_targets(cfg, tickers, result, account)
+    blocked = set()
+    for client in exchanges.values():
+        blocked |= set(getattr(client, "delisting_bases", set()))
+    needed = _scan_targets(cfg, tickers, result, account, blocked)
     limit = ohlcv_lookback_bars(cfg.strategy)
     series = {}
     for asset in needed.values():
@@ -165,7 +168,7 @@ def _cycle(cfg, db, journal, account, exchanges, book, previous_pool):
     return previous_pool
 
 
-def _scan_targets(cfg, tickers, result, account) -> dict:
+def _scan_targets(cfg, tickers, result, account, blocked_bases: set[str] | None = None) -> dict:
     """Top scan_top_n USDT gainers, plus names already resolved or held.
 
     Same ticker on both venues prefers Binance. A known canonical collision is
@@ -173,6 +176,7 @@ def _scan_targets(cfg, tickers, result, account) -> dict:
     ``ticker:SYMBOL`` id; that fallback is not used for a collision.
     """
     strategy = cfg.strategy
+    blocked = {str(base).upper() for base in (blocked_bases or set())}
     resolved = {}
     collisions: set[str] = set()
     if result is not None:
@@ -185,7 +189,11 @@ def _scan_targets(cfg, tickers, result, account) -> dict:
             if not str(symbol).endswith("/USDT"):
                 continue
             base = str(symbol).split("/")[0].upper()
+            if base in blocked:
+                continue
             if base in strategy.stable_symbols or base in strategy.wrapped_symbols or base in strategy.tokenized_stock_symbols:
+                continue
+            if base in strategy.etf_symbols:
                 continue
             if base in strategy.exclude_major_symbols or strategy.leveraged_regex.search(base):
                 continue

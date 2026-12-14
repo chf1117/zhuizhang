@@ -24,7 +24,7 @@ from altmomentum.timeutil import parse_time
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="altmomentum", description="山寨币短线突破纸交易与回测")
+    parser = argparse.ArgumentParser(prog="altmomentum", description="山寨币短线追涨 v1.1 纸交易与回测")
     sub = parser.add_subparsers(dest="command", required=True)
 
     paper = sub.add_parser("paper", help="纸面交易（默认，且当前唯一交易模式）")

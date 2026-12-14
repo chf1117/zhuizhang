@@ -1,4 +1,4 @@
-# 放宽第一段移动止盈的回撤。
-extends: ../default.yaml
+# 旧突破策略：放宽第一段移动止盈的回撤。
+extends: ../legacy/breakout.yaml
 strategy:
   trail_giveback_1: 0.2
