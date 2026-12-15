@@ -7,14 +7,16 @@ import traceback
 
 from altmomentum.config import AppConfig
 from altmomentum.db import Database, persist_events
-from altmomentum.exchanges import PublicExchange, ticker_gain
+from altmomentum.download import DownloadStats, download_klines, load_eligible
+from altmomentum.eligible import Eligible
+from altmomentum.exchanges import ticker_gain
 from altmomentum.journal import Journal
+from altmomentum.kline_store import KlineStore
 from altmomentum.models import fresh_account
 from altmomentum.report import new_run_id
 from altmomentum.risk import resume_account
 from altmomentum.strategy import History, ohlcv_lookback_bars, simulate
 from altmomentum.timeutil import HOUR_MS, now_shanghai_iso
-from altmomentum.universe import UniverseBook, universe_event
 
 
 def run_paper(cfg: AppConfig, *, once: bool = False, reset_account: bool = False, name: str = "") -> int:
@@ -53,17 +55,13 @@ def run_paper(cfg: AppConfig, *, once: bool = False, reset_account: bool = False
         )
         db.save_paper_account(account)
 
-    exchanges = {
-        exchange_name: PublicExchange(exchange_name, cfg.runtime.request_timeout_seconds)
-        for exchange_name in cfg.runtime.exchanges
-    }
-    book = UniverseBook(cfg)
-    previous_pool: list = []
+    store = KlineStore(cfg.runtime.kline_db_path)
+    cache = _EligibleCache()
     exit_code = 0
     try:
         while True:
             try:
-                previous_pool = _cycle(cfg, db, journal, account, exchanges, book, previous_pool)
+                _cycle(cfg, db, journal, account, store, cache)
             except Exception as exc:
                 exit_code = 1
                 payload = {"message": str(exc), "traceback": traceback.format_exc()[-4000:]}
@@ -80,36 +78,28 @@ def run_paper(cfg: AppConfig, *, once: bool = False, reset_account: bool = False
     finally:
         db.save_paper_account(account)
         db.close()
+        store.close()
     return exit_code
 
 
-def _cycle(cfg, db, journal, account, exchanges, book, previous_pool):
+class _EligibleCache:
+    def __init__(self) -> None:
+        self.coins: list[Eligible] = []
+        self.at = 0.0
+        self.warning = ""
+        self.logged: tuple | None = None
+
+
+def _cycle(cfg, db, journal, account, store: KlineStore, cache: _EligibleCache):
     _apply_control(cfg, db, journal, account)
-    listings = []
-    for client in exchanges.values():
-        listings.extend(client.load_listings())
-    result = book.ensure(listings)
-    signature = tuple(sorted((asset.asset_id, asset.exchange, asset.market_symbol) for asset in result.accepted))
-    universe_key = (signature, book.stale)
-    if universe_key != getattr(book, "logged_key", None):
-        event = universe_event(result, stale=book.stale)
-        event["decision_ts_wall"] = now_shanghai_iso()
-        journal.write(account.run_id, "universe", event)
-        db.insert_event(account.run_id, now_shanghai_iso(), "universe", event)
-        db.commit()
-        book.logged_key = universe_key
-
-    tickers = {}
-    for name, client in exchanges.items():
-        tickers[name] = client.fetch_tickers()
-
+    _refresh_eligible(cfg, db, journal, account, cache)
     now_ms = int(time.time() * 1000)
     bar_ms = cfg.strategy.tf_exec_hours * HOUR_MS
     latest_close, status = _decision_status(
         now_ms, bar_ms, cfg.runtime.max_signal_delay_seconds * 1000, account.last_decision_ts
     )
     if status == "already_processed":
-        return previous_pool
+        return
     if status == "stale":
         journal.write(
             account.run_id,
@@ -123,31 +113,19 @@ def _cycle(cfg, db, journal, account, exchanges, book, previous_pool):
         )
         account.last_decision_ts = latest_close
         db.save_paper_account(account)
-        return previous_pool
+        return
 
-    needed = _scan_targets(cfg, tickers, result, account)
-    limit = ohlcv_lookback_bars(cfg.strategy)
-    series = {}
-    for asset in needed.values():
-        client = exchanges.get(asset.exchange)
-        if client is None:
-            continue
-        try:
-            rows = client.fetch_ohlcv(asset.market_symbol, f"{cfg.strategy.tf_exec_hours}h", limit=limit)
-        except Exception as exc:
-            journal.write(
-                account.run_id,
-                "error",
-                {"message": f"拉取 {asset.exchange} {asset.market_symbol} K 线失败: {exc}", "asset_id": asset.asset_id},
-            )
-            continue
-        series[asset.asset_id] = {"asset": asset, "rows": rows}
-
+    coins = _with_open_positions(cache.coins, account)
+    started = time.monotonic()
+    stats = download_klines(cfg, store, coins, tail_only=True) if coins else DownloadStats()
+    lookback_ms = ohlcv_lookback_bars(cfg.strategy) * HOUR_MS
+    since = latest_close - lookback_ms - HOUR_MS
     histories = []
-    for asset_id, item in series.items():
-        asset = item["asset"]
-        symbol = getattr(asset, "market_symbol", None) or getattr(asset, "display_symbol")
-        histories.append(History(asset_id, symbol, asset.exchange, item["rows"]))
+    for coin in coins:
+        rows = store.load(coin.exchange, coin.symbol, since_ms=since, until_ms=latest_close)
+        if not rows:
+            continue
+        histories.append(History(coin.asset_id, coin.symbol, coin.exchange, rows))
     _account, events = simulate(
         histories,
         cfg.strategy,
@@ -162,17 +140,78 @@ def _cycle(cfg, db, journal, account, exchanges, book, previous_pool):
     persist_events(db, account.run_id, events)
     account.last_decision_ts = latest_close
     db.save_paper_account(account)
-    return previous_pool
+    summary = {
+        "coins": len(coins),
+        "scanned": len(histories),
+        "requests": stats.requests,
+        "failed": stats.failed,
+        "failures": stats.failures,
+        "bars_written": stats.bars,
+        "seconds": round(time.monotonic() - started, 3),
+        "decision_ts": latest_close,
+        "message": "本小时全市场扫描",
+    }
+    if cache.warning:
+        summary["universe_warning"] = cache.warning
+    journal.write(account.run_id, "cycle", summary)
+    db.insert_event(account.run_id, now_shanghai_iso(), "cycle", summary)
+    db.commit()
 
 
-def _scan_targets(cfg, tickers, result, account) -> dict:
-    """Top scan_top_n USDT gainers, plus names already resolved or held.
+def _refresh_eligible(cfg, db, journal, account, cache: _EligibleCache) -> None:
+    now = time.time()
+    if cache.coins and now - cache.at < cfg.runtime.universe_refresh_seconds:
+        return
+    coins, warning = load_eligible(cfg, with_volume=cfg.strategy.min_quote_volume_24h > 0)
+    cache.coins = coins
+    cache.at = now
+    cache.warning = warning
+    signature = tuple((coin.exchange, coin.symbol) for coin in coins)
+    if signature == cache.logged:
+        return
+    cache.logged = signature
+    event = {
+        "kind": "universe",
+        "accepted": len(coins),
+        "binance": sum(1 for coin in coins if coin.exchange == "binance"),
+        "bitget": sum(1 for coin in coins if coin.exchange == "bitget"),
+        "warning": warning,
+        "message": "全市场现货 USDT，币安优先，不要求 CoinGecko",
+        "decision_ts_wall": now_shanghai_iso(),
+    }
+    journal.write(account.run_id, "universe", {key: value for key, value in event.items() if key != "kind"})
+    db.insert_event(account.run_id, now_shanghai_iso(), "universe", event)
+    db.commit()
 
-    Same ticker on both venues prefers Binance. A known canonical collision is
-    dropped. A gainer that still has no CoinGecko id keeps an explicit
-    ``ticker:SYMBOL`` id; that fallback is not used for a collision.
+
+def _with_open_positions(coins: list[Eligible], account) -> list[Eligible]:
+    """已持仓的币即使暂时不在合格名单里，也要继续拉 K 线才能出场。"""
+    known = {(coin.exchange, coin.symbol) for coin in coins}
+    extra: list[Eligible] = []
+    for pos in account.positions.values():
+        symbol = pos.symbol if "/" in pos.symbol else f"{pos.symbol}/USDT"
+        if (pos.exchange, symbol) in known:
+            continue
+        base = symbol.split("/")[0].upper()
+        extra.append(
+            Eligible(
+                exchange=pos.exchange,
+                symbol=symbol,
+                base=base,
+                asset_id=pos.asset_id,
+                api_symbol=base + "USDT",
+            )
+        )
+    return list(coins) + extra
+
+
+def _scan_targets(cfg, tickers, result, account, blocked_bases: set[str] | None = None) -> dict:
+    """旧的涨幅榜挑选。v1.1 纸交易不再用它选币，身份测试还在调用。
+
+    同一只币两边都有时优先币安。已知的简称冲突会丢掉。
     """
     strategy = cfg.strategy
+    blocked = {str(base).upper() for base in (blocked_bases or set())}
     resolved = {}
     collisions: set[str] = set()
     if result is not None:
@@ -185,7 +224,11 @@ def _scan_targets(cfg, tickers, result, account) -> dict:
             if not str(symbol).endswith("/USDT"):
                 continue
             base = str(symbol).split("/")[0].upper()
+            if base in blocked:
+                continue
             if base in strategy.stable_symbols or base in strategy.wrapped_symbols or base in strategy.tokenized_stock_symbols:
+                continue
+            if base in strategy.etf_symbols:
                 continue
             if base in strategy.exclude_major_symbols or strategy.leveraged_regex.search(base):
                 continue

@@ -11,6 +11,30 @@ from altmomentum.timeutil import now_shanghai_iso
 from altmomentum.universe import UniverseBook, result_to_dict
 
 
+def export_store_json(store, out_dir: str | Path, coins) -> Path:
+    """把库里已有的 1h K 线另存成 JSON，方便旧的 --history 回测。"""
+    root = Path(out_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    manifest = []
+    for coin in coins:
+        rows = store.load(coin.exchange, coin.symbol)
+        target_dir = root / coin.exchange
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / f"{coin.symbol.replace('/', '_')}.json"
+        payload = {
+            "exchange": coin.exchange,
+            "symbol": coin.symbol,
+            "asset_id": coin.asset_id,
+            "timeframe": "1h",
+            "fetched_at": now_shanghai_iso(),
+            "klines": rows,
+        }
+        target.write_text(json.dumps(payload), encoding="utf-8")
+        manifest.append({"asset_id": coin.asset_id, "symbol": coin.symbol, "exchange": coin.exchange, "bars": len(rows)})
+    (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return root
+
+
 def fetch_history(
     cfg: AppConfig,
     *,

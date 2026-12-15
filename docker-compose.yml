@@ -1,5 +1,6 @@
-# Ubuntu VPS: docker compose up -d
+# Ubuntu VPS, v1.1 paper trader: docker compose up -d --build
 # Host timezone can be Asia/Jakarta. The app clock is Asia/Shanghai.
+# Start it on the server yourself: docker compose up -d --build
 services:
   paper:
     build: .

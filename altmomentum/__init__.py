@@ -1,6 +1,7 @@
-"""Short-term altcoin breakout paper trader and backtest.
+"""v1.1 short-term altcoin paper trader and backtest.
 
-Strategy rules live in ``docs/strategy_rules.md``. Thresholds live in YAML.
+Live rules are in ``docs/strategy_rules.md``. The 2026-12-07 breakout machine
+is kept in ``altmomentum.legacy_breakout`` and is not what paper trading runs.
 """
 
 __version__ = "0.1.0"

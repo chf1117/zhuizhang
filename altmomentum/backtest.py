@@ -1,4 +1,4 @@
-"""Replay the rules on 1h klines. 4h regime bars are built from those 1h closes."""
+"""Replay v1.1 on 1h closes. Fills use the signal bar's close."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ def run_backtest(cfg: AppConfig, series: list[AssetSeries], *, name: str = "") -
                     {"asset_id": asset.asset_id, "symbol": asset.symbol, "exchange": asset.exchange}
                     for asset in series
                 ],
-                "message": "回测使用样本宇宙。涨幅榜按规则的 scan_period 用收盘价计算，不访问 CryptoBubbles。",
+                "message": "回测使用样本宇宙。v1.1 只在已经收盘的 1h K 线上判断，按该根收盘成交，不访问交易所。",
             },
         )
         _emit(db, journal, run_id, events)

@@ -1,40 +1,55 @@
-# 山寨短线追涨。参数名和当前值来自规则正文。
-# position_pct = risk_pct / stop_pct，total_risk_pct = risk_pct × max_positions。
-# 引擎按这两个公式计算，改 risk_pct 或 stop_pct 或 max_positions 即可。
+# 山寨短线追涨 v1.1。纸交易默认跑这份配置。
+# 旧突破策略在 config/legacy/breakout.yaml，代码在 altmomentum/legacy_breakout.py。
+# 单笔仓位直接用 position_pct（5%），不再用 risk_pct / stop_pct。
 # 纸交易不需要 API key。coingecko_api_key_env 必须留空。
 
 strategy:
-  tf_regime: 4h
+  strategy_id: v1.1
+  tf_regime: 1h
   tf_exec: 1h
   exchanges: [binance, bitget]
   scan_period: 1d
+  # 保留字段，纸交易不再用涨幅榜名额选币。全市场合格币每小时都扫。
   scan_top_n: 30
-  stop_pct: 0.20
-  risk_pct: 0.01
+  # 初始止损：收盘跌破买入价 12%。到过 +20% 后止损上移到买入价。
+  stop_pct: 0.12
   position_pct: 0.05
-  max_positions: 3
-  total_risk_pct: 0.03
+  max_positions: 5
+  # 账户合计回撤到这个比例就停止新开仓，不平仓。不是 v1.1 的单笔出场。
   max_drawdown_pct: 0.15
-  slippage_pct: 0.02
-  breakout_margin_pct: 0.02
-  breakout_fail_bars: 6
-  time_stop_bars: 6
-  time_stop_min_gain: 0.05
-  trail_start_1: 0.20
-  trail_giveback_1: 0.15
-  trail_start_2: 0.40
-  trail_giveback_2: 0.10
-  swing_lookback: 7d
-  consol_retrace: 0.5
-  fib_fail: 0.618
-  rank_lookback: 24h
-  rank_min_return: 0
-  candidate_max: 10
-  observe_max: 20
-  observe_max_days: 5
-  min_volume_24h: 5000000
-  min_volume_24h_enabled: false
-  # 下面不是规则表里的变量。手续费约 0.10%；纸面权益各 1000；两边都有时用币安。
+  # v1.1 按信号那根 1h 收盘成交。默认不加买入滑点，和规则回放一致。
+  slippage_pct: 0
+  # 放量倍数 = 放量根成交额 / 盘整段平均成交额。没有上限。取最早的合格买点。
+  volume_multiple: 2
+  consol_min_bars: 12
+  # 横盘：振幅<=8% 且 |净变化|<=3%。微涨：振幅<=20% 且净涨 3%~18%。
+  sideways_amp: 0.08
+  sideways_net_abs: 0.03
+  mild_up_amp: 0.20
+  mild_up_net_lo: 0.03
+  mild_up_net_hi: 0.18
+  breakout_follow_bars: 12
+  dump_after_spike_pct: 0.08
+  prior_dump_bar: 0.12
+  prior_dump_lookback: 6
+  prior_dip_pct: 0.10
+  prior_rebound_pct: 0.08
+  # 24h 成交额下限。0 表示关闭。
+  min_quote_volume_24h: 0
+  # 买入价相对起点超过 +25% 不买。横盘起点是盘整中位收盘，微涨起点是盘整最低收盘。
+  max_extension_pct: 0.25
+  # 买入根收盘相对上一根收盘 ≥ 15% 不买。
+  max_buy_bar_return: 0.15
+  breakeven_trigger_pct: 0.20
+  partial_trigger_pct: 0.40
+  partial_fraction: 0.5
+  trail_giveback_pct: 0.20
+  trail_tighten_trigger_pct: 0.50
+  trail_tight_giveback_pct: 0.15
+  time_exit_hours: 120
+  # 盘整向前最多看 7 天。
+  setup_lookback: 7d
+  # 手续费只记账，不参与买卖条件。约 0.10%。纸面权益各 1000。两边都有时用币安。
   taker_fee_pct: 0.001
   initial_equity_binance: 1000
   initial_equity_bitget: 1000
@@ -86,13 +101,33 @@ strategy:
     - GOOG
     - META
     - MSFT
+    - NFLX
+    - AMD
+    - COIN
+    - MSTR
+    - HOOD
+    - PLTR
+  etf_symbols:
     - SPY
     - QQQ
+    - IWM
+    - DIA
+    - VTI
+    - EEM
+    - GLD
+    - SLV
+    - TQQQ
+    - SQQQ
+    - ARKK
+    - BITO
   leveraged_token_regex: '(?:UP|DOWN|BULL|BEAR|\d+L|\d+S)$'
   excluded_category_reasons:
     stablecoins: stable
     wrapped-tokens: wrapped
     liquid-staking: wrapped
+    tokenized-stock: tokenized_stock
+    tokenized-stocks: tokenized_stock
+    etf: etf
 
 runtime:
   timezone: Asia/Shanghai
@@ -111,3 +146,9 @@ runtime:
   exchanges: [binance, bitget]
   request_timeout_seconds: 20
   universe_file: null
+  kline_db_path: data/klines.sqlite
+  api_host: 127.0.0.1
+  api_port: 8765
+  # 全市场每小时拉最近几根时的请求间隔，避免打满公开接口。
+  request_gap_seconds: 0.08
+  tail_bars: 3

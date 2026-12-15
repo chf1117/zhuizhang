@@ -20,8 +20,12 @@ def equity_by_exchange(account: Account, marks: dict[str, float]) -> dict[str, f
 
 
 def position_fraction(cfg: StrategyConfig) -> float:
-    """``position_pct = risk_pct / stop_pct``. The YAML value is the current export."""
-    return cfg.risk_pct / cfg.stop_pct
+    """Fraction of this exchange's equity for one trade.
+
+    v1.1 reads ``position_pct`` directly (5%). The backed-up breakout loader
+    still stores ``position_pct = risk_pct / stop_pct`` before this is called.
+    """
+    return cfg.position_pct
 
 
 def size_qty(cash: float, equity: float, fill_price: float, cfg: StrategyConfig) -> float:

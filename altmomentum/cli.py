@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 
+from altmomentum.api_server import serve
 from altmomentum.backtest import run_backtest
 from altmomentum.config import load_config
-from altmomentum.dataset import load_fixture, load_history_dir
+from altmomentum.dataset import load_fixture, load_history_dir, load_kline_store
 from altmomentum.db import Database
-from altmomentum.history import fetch_history
+from altmomentum.download import download_klines, load_eligible
+from altmomentum.history import export_store_json
+from altmomentum.kline_store import KlineStore
 from altmomentum.paper import request_resume, run_paper
 from altmomentum.report import (
     build_report,
@@ -24,7 +28,7 @@ from altmomentum.timeutil import parse_time
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="altmomentum", description="山寨币短线突破纸交易与回测")
+    parser = argparse.ArgumentParser(prog="altmomentum", description="山寨币短线追涨 v1.1 纸交易与回测")
     sub = parser.add_subparsers(dest="command", required=True)
 
     paper = sub.add_parser("paper", help="纸面交易（默认，且当前唯一交易模式）")
@@ -38,13 +42,20 @@ def main(argv: list[str] | None = None) -> int:
     source = backtest.add_mutually_exclusive_group(required=True)
     source.add_argument("--fixture", help="离线样本 JSON，不访问交易所")
     source.add_argument("--history", help="fetch-history 写出的目录")
+    source.add_argument("--store", action="store_true", help="用本地 1h K 线库")
     backtest.add_argument("--run-name", default="")
 
-    fetch = sub.add_parser("fetch-history", help="从公开接口拉取并缓存 1h K 线")
+    fetch = sub.add_parser("fetch-history", help="把 1h K 线补进本地库，只拉缺口")
     _add_config_args(fetch)
-    fetch.add_argument("--since", required=True, help="开始时间，YYYY-MM-DD 或 ISO-8601")
-    fetch.add_argument("--out", help="缓存目录，默认用配置里的 history_dir")
+    fetch.add_argument("--days", type=int, default=7, help="向前补多少天，默认 7")
+    fetch.add_argument("--since", default="", help="开始时间，YYYY-MM-DD 或 ISO-8601。给了就不用 --days")
+    fetch.add_argument("--exchange", default="", help="只拉 binance 或 bitget")
+    fetch.add_argument("--symbol", action="append", default=[], help="只拉这些币，例如 BTC/USDT。可重复")
+    fetch.add_argument("--out", default="", help="同时把 K 线写成 JSON 目录。不写则只进 SQLite")
     fetch.add_argument("--max-assets", type=int, default=0, help="只下载前 N 个资产，0 表示全部")
+
+    serve_parser = sub.add_parser("serve", help="本机 HTTP：触发下载、查进度、看 K 线覆盖")
+    _add_config_args(serve_parser)
 
     compare = sub.add_parser("compare", help="对比回测 run_id")
     _add_config_args(compare)
@@ -77,8 +88,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "backtest":
             return _backtest(cfg, args)
         if args.command == "fetch-history":
-            out = args.out or cfg.runtime.history_dir
-            fetch_history(cfg, since_ms=parse_time(args.since), out_dir=out, max_assets=args.max_assets)
+            return _fetch(cfg, args)
+        if args.command == "serve":
+            serve(cfg)
             return 0
         if args.command == "compare":
             db = Database(cfg.runtime.db_path)
@@ -128,14 +140,57 @@ def _add_config_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _backtest(cfg, args) -> int:
+    hours = (cfg.strategy.tf_exec_hours, cfg.strategy.tf_regime_hours)
     if args.fixture:
-        series = load_fixture(args.fixture, cfg.strategy.tf_exec_hours, cfg.strategy.tf_regime_hours)
+        series = load_fixture(args.fixture, *hours)
+    elif args.store:
+        series = load_kline_store(cfg.runtime.kline_db_path, *hours)
     else:
-        series = load_history_dir(args.history, cfg.strategy.tf_exec_hours, cfg.strategy.tf_regime_hours)
+        series = load_history_dir(args.history, *hours)
     report = run_backtest(cfg, series, name=args.run_name)
     print(format_report(report))
     print(f"报告文件: {report['report_path']}")
     return 0
+
+
+def _fetch(cfg, args) -> int:
+    coins, warning = load_eligible(cfg, with_volume=True)
+    if args.exchange:
+        coins = [coin for coin in coins if coin.exchange == args.exchange.lower()]
+    if args.symbol:
+        wanted = set()
+        for item in args.symbol:
+            text = item.upper().replace("-", "/")
+            wanted.add(text if "/" in text else f"{text}/USDT")
+            wanted.add(text.split("/")[0])
+        coins = [coin for coin in coins if coin.symbol.upper() in wanted or coin.base.upper() in wanted]
+    if args.max_assets > 0:
+        coins = coins[: args.max_assets]
+    since_ms = parse_time(args.since) if args.since else None
+    store = KlineStore(cfg.runtime.kline_db_path)
+    try:
+        stats = download_klines(cfg, store, coins, days=args.days, since_ms=since_ms)
+        if args.out:
+            export_store_json(store, args.out, coins)
+    finally:
+        store.close()
+    print(
+        json.dumps(
+            {
+                "coins": stats.coins,
+                "requests": stats.requests,
+                "failed": stats.failed,
+                "bars": stats.bars,
+                "seconds": round(stats.seconds, 3),
+                "failures": stats.failures,
+                "warning": warning or stats.warning,
+                "db": cfg.runtime.kline_db_path,
+            },
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
+    return 1 if stats.failed and stats.bars == 0 else 0
 
 
 def _sweep(args) -> int:

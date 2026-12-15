@@ -7,6 +7,58 @@ from __future__ import annotations
 
 from altmomentum.identity import Listing
 
+_DELIST_STATUS = {
+    "break",
+    "halt",
+    "halting",
+    "delisting",
+    "delisted",
+    "offline",
+    "sell_only",
+    "close",
+    "closed",
+    "pre_delist",
+}
+_DELIST_FLAGS = ("isST", "isSt", "isst", "st", "monitoring", "isMonitoring", "delisting", "isDelisting")
+
+
+def delisting_reason(market: dict) -> str | None:
+    """Public market metadata for ST, Monitoring, and delist tags. No API key.
+
+    A coin that is still TRADING/online but carries one of those tags is blocked.
+    Ordinary spot markets return None.
+    """
+    if not isinstance(market, dict):
+        return None
+    info = market.get("info") if isinstance(market.get("info"), dict) else {}
+    if market.get("active") is False:
+        return "delisting"
+    status = str(
+        market.get("status") or info.get("status") or info.get("symbolStatus") or info.get("symbol_status") or ""
+    ).strip().lower()
+    if status in _DELIST_STATUS:
+        return "delisting"
+    tags: list[str] = []
+    for source in (market, info):
+        raw = source.get("tags") if isinstance(source, dict) else None
+        if raw is None and isinstance(source, dict):
+            raw = source.get("tag") or source.get("coinTag") or source.get("symbolTag")
+        if isinstance(raw, str):
+            tags.append(raw)
+        elif isinstance(raw, (list, tuple)):
+            tags.extend(str(item) for item in raw)
+    for key in _DELIST_FLAGS:
+        value = info.get(key, market.get(key))
+        if value in (True, 1, "1", "true", "True", "yes", "YES"):
+            return "delisting"
+    for tag in tags:
+        low = tag.strip().lower()
+        if low in {"st", "st-tag", "monitoring", "delisting", "delist"}:
+            return "delisting"
+        if "monitor" in low or "delist" in low or "special treatment" in low:
+            return "delisting"
+    return None
+
 
 class PublicExchange:
     def __init__(self, name: str, timeout_seconds: int):
@@ -30,14 +82,19 @@ class PublicExchange:
         self.client.apiKey = ""
         self.client.secret = ""
         self.client.password = ""
+        self.delisting_bases: set[str] = set()
 
     def load_listings(self) -> list[Listing]:
         self.client.load_markets()
         listings: list[Listing] = []
+        self.delisting_bases = set()
         for market in self.client.markets.values():
             if not market.get("spot") or market.get("quote") != "USDT":
                 continue
-            if market.get("active") is False:
+            base = str(market.get("base") or "").upper()
+            if delisting_reason(market):
+                if base:
+                    self.delisting_bases.add(base)
                 continue
             listings.append(
                 Listing(

@@ -1,35 +1,50 @@
-"""Rules state machine: six price states, two pools, five exits.
+"""v1.1 short-term altcoin breakout. Decisions use 1h closes only.
 
-See docs/strategy_rules.md. Signals use closes only. Buys fill on the next
-1h open with slippage. Sells fill on the next 1h open with no slippage.
+See docs/strategy_rules.md. The 2026-12-07 breakout machine is kept in
+altmomentum.legacy_breakout and is not used here.
+
+Buys and sells fill at the signal bar's close. Buy slippage is applied only
+when slippage_pct is non-zero. Sells never take slippage. After a full exit
+the asset is not bought again on this account.
 """
 
 from __future__ import annotations
 
+import statistics
 from dataclasses import dataclass, field
 
-from altmomentum.bars import aggregate, select_closed_klines
+from altmomentum.bars import normalize_klines, select_closed_klines
 from altmomentum.config import StrategyConfig
 from altmomentum.execution import buy_cost, sell_proceeds, simulate_buy, simulate_sell
 from altmomentum.models import Account, Position, fresh_account
-from altmomentum.risk import apply_drawdown, equity_by_exchange, equity_event, size_qty
+from altmomentum.risk import apply_drawdown, equity_event, size_qty
 from altmomentum.timeutil import HOUR_MS
 
-CANDIDATE_STATES = {"微涨", "暴涨", "高位横盘", "企稳"}
-OBSERVE_STATES = {"回落"}
-EXIT_PRIORITY = ("突破失败", "固定止损", "时间止损", "移动止盈", "跌破")
+STOP_12 = "止损12%"
+BREAKEVEN = "保本"
+TRAIL_20 = "回撤20%"
+TRAIL_15 = "回撤15%(过+50%)"
+TIME_120 = "满120h"
+PARTIAL = "分批+40%"
 
 
-@dataclass
-class RegimePoint:
-    state: str
-    launch_low: float
-    round_high: float
-    structure: float | None
-    retrace: float
-    fib_line: float
-    leg_start: int
-    close_ts: int = 0
+@dataclass(frozen=True)
+class HBar:
+    open_ts: int
+    close_ts: int
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    # 交易所给出的成交额。缺省时用基础成交量 × 收盘价。
+    quote_volume: float = 0.0
+
+    @property
+    def quote(self) -> float:
+        if self.quote_volume > 0:
+            return self.quote_volume
+        return self.volume * self.close
 
 
 @dataclass
@@ -39,354 +54,411 @@ class History:
     exchange: str
     klines: list
     volume_24h: float = 0.0
+    block_reason: str = ""
+
+
+@dataclass(frozen=True)
+class BuySignal:
+    index: int
+    close: float
+    close_ts: int
+    multiple: float
+    range_high: float
+    start_low: float
+    spike_index: int
+    accepted: bool
+    reject_reason: str | None = None
+    # (横盘优先, 盘整越长越好, 振幅越小越好)。同一根买入有多个放量时取最高分。
+    score: tuple = ()
+
+
+@dataclass(frozen=True)
+class ExitAction:
+    reason: str
+    qty: float
+    kind: str  # "partial" or "exit"
 
 
 @dataclass
-class _PoolMem:
-    asset_id: str
-    state: str
-    rank_return: float
-    exchange: str
-    symbol: str
-    observe_since: int | None = None
-    anchor: float | None = None
-
-
-def classify_regimes(closes: list[float], cfg: StrategyConfig, close_times: list[int] | None = None) -> list[RegimePoint]:
-    """Classify each 4h close. Earlier conditions win: 跌破, 企稳, 回落, 高位横盘, 微涨.
-
-    暴涨 shares the new-high branch with 微涨. The rules say not to split them
-    quantitatively yet, so a new round high is marked 微涨 and treated as 暴涨
-    for pool admission.
-    """
-    points: list[RegimePoint] = []
-    states: list[str] = []
-    leg_start = 0
-    confirmed: float | None = None
-    stabilize_on = False
-    stabilize_low: float | None = None
-    lookback = cfg.swing_lookback_bars
-    for i, close in enumerate(closes):
-        start = max(leg_start, i + 1 - lookback)
-        segment = closes[start : i + 1]
-        round_high = max(segment)
-        high_at = start + segment.index(round_high)
-        launch_low = min(closes[start:high_at]) if high_at > start else round_high
-        span = round_high - launch_low
-        retrace = 0.0 if span <= 0 else (round_high - close) / span
-        fib_line = round_high - span * cfg.fib_fail
-        if i >= 2 and closes[i - 1] < closes[i - 2] and close > closes[i - 1]:
-            pivot = closes[i - 1]
-            if confirmed is None or pivot > confirmed:
-                confirmed = pivot
-            if states and states[-1] == "回落":
-                stabilize_on = True
-                stabilize_low = pivot
-        prev_max = max(closes[start:i]) if i > start else None
-        is_new_high = prev_max is None or close > prev_max
-        structure_break = confirmed is not None and close < confirmed
-        fib_break = retrace > cfg.fib_fail + 1e-12
-        if structure_break or fib_break:
-            state = "跌破"
-            stabilize_on = False
-            stabilize_low = None
-            leg_start = i + 1
-            confirmed = None
-        elif stabilize_on and stabilize_low is not None and close < stabilize_low:
-            stabilize_on = False
-            state = _retrace_state(retrace, is_new_high, cfg)
-        elif stabilize_on and stabilize_low is not None and not is_new_high:
-            state = "企稳"
-        elif is_new_high:
-            state = "微涨"
-            stabilize_on = False
-        else:
-            state = _retrace_state(retrace, False, cfg)
-        ts = close_times[i] if close_times and i < len(close_times) else 0
-        points.append(
-            RegimePoint(
-                state=state,
-                launch_low=launch_low,
-                round_high=round_high,
-                structure=confirmed,
-                retrace=retrace,
-                fib_line=fib_line,
-                leg_start=leg_start if state != "跌破" else i + 1,
-                close_ts=ts,
-            )
-        )
-        # leg_start stored on a 跌破 bar is the next index; the point above
-        # already used the pre-reset leg. Keep the recorded leg_start as the
-        # start that applied to this bar.
-        points[-1].leg_start = start
-        states.append(state)
-    return points
-
-
-def _retrace_state(retrace: float, is_new_high: bool, cfg: StrategyConfig) -> str:
-    if is_new_high or retrace <= 0:
-        return "微涨"
-    if cfg.consol_retrace <= retrace <= cfg.fib_fail + 1e-12:
-        return "回落"
-    if 0 < retrace < cfg.consol_retrace:
-        return "高位横盘"
-    return "微涨"
-
-
-def execution_prior_high(closes: list[float], anchor: float | None) -> float | None:
-    """Most recent 1h close high that was followed by a lower close.
-
-    If this round's 1h closes never pulled back, use the close from when the
-    coin entered the candidate pool.
-    """
-    for i in range(len(closes) - 2, -1, -1):
-        if closes[i] > closes[i + 1] and (i == 0 or closes[i] >= closes[i - 1]):
-            return closes[i]
-    return anchor
-
-
-def buy_slippage_ok(estimated: float, cfg: StrategyConfig) -> bool:
-    return estimated <= cfg.slippage_pct + 1e-15
-
-
-def exit_reason_for_path(
-    entry_price: float,
-    prior_high: float,
-    closes_after_entry: list[float],
-    regime_state: str,
-    cfg: StrategyConfig,
-) -> str | None:
-    """First section-7 reason on the path. ``closes_after_entry`` ends at the bar being judged."""
-    if entry_price <= 0 or not closes_after_entry:
-        return None
-    max_close = entry_price
-    trail = entry_price * (1.0 - cfg.stop_pct)
-    fired = None
-    for i, close in enumerate(closes_after_entry, start=1):
-        max_close = max(max_close, close)
-        max_gain = (max_close - entry_price) / entry_price
-        reason = None
-        if i <= cfg.breakout_fail_bars and close < prior_high:
-            reason = "突破失败"
-        elif max_gain < cfg.trail_start_1 and close <= entry_price * (1.0 - cfg.stop_pct):
-            reason = "固定止损"
-        elif i >= cfg.time_stop_exec_bars and max_gain < cfg.time_stop_min_gain:
-            reason = "时间止损"
-        elif max_gain >= cfg.trail_start_1:
-            give = cfg.trail_giveback_2 if max_gain >= cfg.trail_start_2 else cfg.trail_giveback_1
-            trail = max(trail, max_close * (1.0 - give))
-            if close <= trail:
-                reason = "移动止盈"
-        if reason:
-            fired = reason
-            break
-    if fired:
-        return fired
-    if regime_state == "跌破":
-        return "跌破"
-    return None
-
-
-def _rank_return(closes: list[float], bars: int) -> float:
-    if len(closes) < 2:
-        return 0.0
-    steps = min(bars, len(closes) - 1)
-    base = closes[-1 - steps]
-    if base <= 0:
-        return 0.0
-    return closes[-1] / base - 1.0
-
-
-@dataclass
-class _AssetView:
-    history: History
-    rows: list
-    by_open: dict[int, tuple]
-    exec_closes: list[tuple[int, float]]
-    regime_by_close: dict[int, RegimePoint]
-    regime_closes: list[tuple[int, float]]
+class ExitPlan:
+    actions: list[ExitAction] = field(default_factory=list)
+    max_close: float = 0.0
+    catchup: bool = False
 
 
 def ohlcv_lookback_bars(cfg: StrategyConfig) -> int:
-    """1h bars covering the 4h swing window, the daily scan, and a small buffer."""
-    return cfg.swing_lookback_bars * cfg.tf_regime_hours + cfg.scan_period_hours + 8
+    """盘整回看 + 放量后的突破窗口 + 先大跌检查 + 少量余量。"""
+    return cfg.setup_lookback_bars + cfg.breakout_follow_bars + cfg.prior_dump_lookback + 2
 
 
-def _views(histories: list[History], cfg: StrategyConfig, as_of_ms: int | None = None) -> list[_AssetView]:
-    regime_ms = cfg.tf_regime_hours * HOUR_MS
-    exec_ms = cfg.tf_exec_hours * HOUR_MS
-    horizon_ms = ohlcv_lookback_bars(cfg) * HOUR_MS
-    views = []
-    for history in histories:
-        if as_of_ms is None:
-            source_rows = history.klines
-            closed_opens = None
-        else:
-            closed_rows, in_progress = select_closed_klines(history.klines, exec_ms, as_of_ms, horizon_ms)
-            source_rows = list(closed_rows) + list(in_progress)
-            closed_opens = {int(row[0]) for row in closed_rows if row}
-        rows = []
-        by_open = {}
-        for row in source_rows:
-            ts, opened, high, low, close, volume = int(row[0]), float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5])
-            item = (ts, opened, high, low, close, volume)
-            by_open[ts] = item
-            rows.append(item)
-        rows.sort()
-        decision_rows = rows if closed_opens is None else [item for item in rows if item[0] in closed_opens]
-        exec_closes = [(ts + exec_ms, close) for ts, _o, _h, _l, close, _v in decision_rows]
-        bars = aggregate(decision_rows, cfg.tf_exec_hours, cfg.tf_regime_hours)
-        regime_closes = [(bar.close_ts(regime_ms), bar.close) for bar in bars]
-        regimes = classify_regimes(
-            [close for _ts, close in regime_closes],
-            cfg,
-            [ts for ts, _close in regime_closes],
-        )
-        regime_by_close = {point.close_ts: point for point in regimes}
-        views.append(
-            _AssetView(history, decision_rows, by_open, exec_closes, regime_by_close, regime_closes)
-        )
-    return views
-
-
-def _close_at(view: _AssetView, ts: int) -> float | None:
-    for close_ts, close in view.exec_closes:
-        if close_ts == ts:
-            return close
+def asset_block_reason(history: History, cfg: StrategyConfig) -> str | None:
+    if history.block_reason:
+        return history.block_reason
+    base = history.symbol.split("/")[0].upper()
+    if base in cfg.tokenized_stock_symbols:
+        return "tokenized_stock"
+    if base in cfg.etf_symbols:
+        return "etf"
+    if base in cfg.stable_symbols:
+        return "stable"
+    if base in cfg.wrapped_symbols:
+        return "wrapped"
+    if base in cfg.exclude_major_symbols:
+        return "major"
+    if cfg.leveraged_regex.search(base):
+        return "leveraged"
     return None
 
 
-def _closes_upto(view: _AssetView, ts: int, since_ts: int = 0) -> list[float]:
-    return [close for close_ts, close in view.exec_closes if since_ts < close_ts <= ts]
+def classify_base(closes: list[float], cfg: StrategyConfig) -> tuple[str | None, float | None, float | None, float | None]:
+    """横盘或微涨。净跌超过 3% 不是盘整。与研究脚本 classify_base 一致。"""
+    if len(closes) < cfg.consol_min_bars:
+        return None, None, None, None
+    mid = statistics.median(closes)
+    if not mid or mid <= 0:
+        return None, None, None, None
+    amp = (max(closes) - min(closes)) / mid
+    net = closes[-1] / closes[0] - 1.0
+    if net < -cfg.sideways_net_abs:
+        return None, amp, net, mid
+    if amp <= cfg.sideways_amp and abs(net) <= cfg.sideways_net_abs:
+        return "横盘", amp, net, mid
+    if amp <= cfg.mild_up_amp and cfg.mild_up_net_lo <= net <= cfg.mild_up_net_hi:
+        return "微涨", amp, net, mid
+    if amp <= cfg.sideways_amp and cfg.mild_up_net_lo < net <= cfg.mild_up_net_hi:
+        return "微涨", amp, net, mid
+    return None, amp, net, mid
 
 
-def _quote_volume_24h(view: _AssetView, ts: int) -> float:
-    total = 0.0
-    for close_ts, close in view.exec_closes:
-        if ts - 24 * HOUR_MS < close_ts <= ts:
-            # base volume is on the open row
-            open_ts = close_ts - HOUR_MS
-            row = view.by_open.get(open_ts)
-            if row:
-                total += row[5] * close
-    return total
-
-
-@dataclass
-class _Pools:
-    candidate: dict[str, _PoolMem] = field(default_factory=dict)
-    observe: dict[str, _PoolMem] = field(default_factory=dict)
-    anchor: dict[str, float] = field(default_factory=dict)
-    observe_since: dict[str, int] = field(default_factory=dict)
-    observe_blocked: set[str] = field(default_factory=set)
-
-
-def _assign_pools(
-    pools: _Pools,
-    views: list[_AssetView],
-    latest: dict[str, RegimePoint],
-    ts: int,
-    held: set[str],
-    cfg: StrategyConfig,
-) -> dict | None:
-    scan_rows = []
-    for view in views:
-        closes = _closes_upto(view, ts)
-        if not closes:
-            continue
-        scan_rows.append((view, _rank_return(closes, max(1, cfg.scan_period_hours // cfg.tf_exec_hours))))
-    scan_rows.sort(key=lambda item: (-item[1], item[0].history.asset_id))
-    top_ids = {view.history.asset_id for view, _ret in scan_rows[: cfg.scan_top_n]}
-    already = set(pools.candidate) | set(pools.observe)
-    considered = []
-    for view, _scan_ret in scan_rows:
-        asset_id = view.history.asset_id
-        if asset_id not in top_ids and asset_id not in already and asset_id not in held:
-            continue
-        point = latest.get(asset_id)
-        if point is None:
-            continue
-        if cfg.min_volume_24h_enabled and _quote_volume_24h(view, ts) < cfg.min_volume_24h:
-            continue
-        rank_closes = [close for _t, close in view.regime_closes if _t <= ts]
-        rank_ret = _rank_return(rank_closes, cfg.rank_lookback_bars)
-        considered.append(
-            _PoolMem(asset_id, point.state, rank_ret, view.history.exchange, view.history.symbol)
-        )
-    expire_ms = cfg.observe_max_days * 24 * HOUR_MS
-    for asset_id, since in list(pools.observe_since.items()):
-        if ts - since >= expire_ms:
-            pools.observe_blocked.add(asset_id)
-    candidate_raw = []
-    observe_raw = []
-    for mem in considered:
-        if mem.state == "跌破":
-            pools.observe_blocked.discard(mem.asset_id)
-            continue
-        if mem.state in CANDIDATE_STATES or mem.state == "暴涨":
-            pools.observe_blocked.discard(mem.asset_id)
-            candidate_raw.append(mem)
-        elif mem.state in OBSERVE_STATES:
-            if mem.asset_id in pools.observe_blocked and mem.asset_id not in pools.observe:
-                continue
-            observe_raw.append(mem)
-    prev_c = set(pools.candidate)
-    prev_o = set(pools.observe)
-    pools.candidate = _cap(candidate_raw, cfg.candidate_max, held)
-    pools.observe = _cap(observe_raw, cfg.observe_max, held)
-    for asset_id, mem in pools.candidate.items():
-        if asset_id not in pools.anchor:
-            price = None
-            for view in views:
-                if view.history.asset_id == asset_id:
-                    price = _close_at(view, ts)
-            if price is not None:
-                pools.anchor[asset_id] = price
-        mem.anchor = pools.anchor.get(asset_id)
-    for asset_id in list(pools.anchor):
-        if asset_id not in pools.candidate:
-            pools.anchor.pop(asset_id, None)
-    for asset_id in pools.observe:
-        if asset_id not in pools.observe_since or asset_id in prev_c:
-            pools.observe_since[asset_id] = ts
-    for asset_id in list(pools.observe_since):
-        if asset_id not in pools.observe:
-            pools.observe_since.pop(asset_id, None)
-    now_c = set(pools.candidate)
-    now_o = set(pools.observe)
-    if now_c == prev_c and now_o == prev_o:
+def find_base_before(closes: list[float], quotes: list[float], spike_i: int, cfg: StrategyConfig) -> dict | None:
+    """放量根之前的盘整。多种长度里，横盘优于微涨，其次更长，其次振幅更小。"""
+    end = spike_i - 1
+    if end < cfg.consol_min_bars - 1:
         return None
-    return {
-        "kind": "pool",
-        "decision_ts": ts,
-        "candidate": sorted(now_c),
-        "observe": sorted(now_o),
-        "added_candidate": sorted(now_c - prev_c),
-        "removed_candidate": sorted(prev_c - now_c),
-        "added_observe": sorted(now_o - prev_o),
-        "removed_observe": sorted(prev_o - now_o),
-        "message": "候选池或观察池变化",
-    }
+    best = None
+    longest = min(cfg.setup_lookback_bars, end + 1)
+    for length in range(cfg.consol_min_bars, longest + 1):
+        start = end - length + 1
+        window = closes[start : end + 1]
+        kind, amp, net, mid = classify_base(window, cfg)
+        if not kind or amp is None or mid is None:
+            continue
+        quote_window = quotes[start : end + 1]
+        cand = {
+            "type": kind,
+            "start_i": start,
+            "end_i": end,
+            "len_h": length,
+            "amp": amp,
+            "net": net,
+            "mid_close": mid,
+            "min_close": min(window),
+            "max_close": max(window),
+            "avg_quote": sum(quote_window) / length,
+            "score": (1 if kind == "横盘" else 0, length, -amp),
+        }
+        if best is None or cand["score"] > best["score"]:
+            best = cand
+    return best
 
 
-def _cap(members: list[_PoolMem], limit: int, held: set[str]) -> dict[str, _PoolMem]:
-    """Keep held names, then the highest-ranked others up to ``limit``.
+def prior_dump(closes: list[float], idx: int, cfg: StrategyConfig) -> bool:
+    """买入根之前 6 根里有单根跌幅 ≥12%，或先跌 10% 再拉起 ≥8%。"""
+    lo = max(0, idx - cfg.prior_dump_lookback)
+    for k in range(lo + 1, idx + 1):
+        prev = closes[k - 1]
+        if prev <= 0:
+            continue
+        change = closes[k] / prev - 1.0
+        if change <= -cfg.prior_dump_bar:
+            return True
+    if idx >= 1 and idx > lo and closes[lo] > 0:
+        window_low = min(closes[k] for k in range(lo, idx))
+        rebound = closes[idx] / closes[idx - 1] - 1.0
+        if window_low <= closes[lo] * (1.0 - cfg.prior_dip_pct) and rebound >= cfg.prior_rebound_pct:
+            return True
+    return False
 
-    An open position may sit in the pool without consuming ``candidate_max``
-    or ``observe_max``. Names that are not held still stop at ``limit``.
+
+def resolve_breakout(closes: list[float], spike_i: int, base_high: float, cfg: StrategyConfig) -> tuple[int | None, str | None]:
+    """放量根本身破高，或其后 12 根内破高。破高前收盘跌到放量收盘的 8% 以下则拒绝。"""
+    if closes[spike_i] > base_high:
+        return spike_i, None
+    spike_close = closes[spike_i]
+    min_after = spike_close
+    dumped = False
+    last = min(spike_i + 1 + cfg.breakout_follow_bars, len(closes))
+    floor = spike_close * (1.0 - cfg.dump_after_spike_pct)
+    for j in range(spike_i + 1, last):
+        min_after = min(min_after, closes[j])
+        if closes[j] <= floor:
+            dumped = True
+        if closes[j] > base_high:
+            if dumped or min_after <= floor:
+                return None, "放量后下跌再破高"
+            return j, None
+    return None, "放量后未在12根内收盘破高"
+
+
+def _entry_reject(closes: list[float], buy_i: int, ref: float, cfg: StrategyConfig) -> str | None:
+    if buy_i <= 0 or ref <= 0 or closes[buy_i - 1] <= 0:
+        return "no_prev_close"
+    # 超过 +25% 不买。刚好 +25% 仍买。横盘用中位收盘，微涨用最低收盘。
+    if closes[buy_i] / ref - 1.0 > cfg.max_extension_pct + 1e-9:
+        return "extension"
+    if closes[buy_i] / closes[buy_i - 1] - 1.0 >= cfg.max_buy_bar_return - 1e-12:
+        return "buy_bar_return"
+    if prior_dump(closes, buy_i, cfg):
+        return "prior_dump"
+    return None
+
+
+def _reference_price(base: dict) -> float:
+    if base["type"] == "横盘":
+        return float(base["mid_close"])
+    return float(base["min_close"])
+
+
+def buy_signals(bars: list[HBar], cfg: StrategyConfig) -> list[BuySignal]:
+    """按研究脚本找合格买点。同一根买入只留评分最高的盘整。
+
+    回放时只做最早那笔合格买点；更晚的合格买点要等更早的那笔滚出回看窗口。
+    同一小时有多只币时，调用方按放量倍数从高到低占名额。
     """
-    ranked = sorted(members, key=lambda item: (-item.rank_return, item.asset_id))
-    kept: list[_PoolMem] = []
-    slots = 0
-    for mem in ranked:
-        if mem.asset_id in held:
-            kept.append(mem)
+    if len(bars) < cfg.consol_min_bars + 1:
+        return []
+    closes = [bar.close for bar in bars]
+    quotes = [bar.quote for bar in bars]
+    valid: list[BuySignal] = []
+    rejected: list[BuySignal] = []
+    for i in range(cfg.consol_min_bars, len(bars)):
+        base = find_base_before(closes, quotes, i, cfg)
+        if not base or base["avg_quote"] <= 0:
             continue
-        if slots >= limit:
+        multiple = quotes[i] / base["avg_quote"]
+        if multiple < cfg.volume_multiple:
             continue
-        kept.append(mem)
-        slots += 1
-    return {mem.asset_id: mem for mem in kept}
+        buy_i, reject = resolve_breakout(closes, i, base["max_close"], cfg)
+        if buy_i is None:
+            rejected.append(
+                BuySignal(
+                    index=i,
+                    close=closes[i],
+                    close_ts=bars[i].close_ts,
+                    multiple=multiple,
+                    range_high=base["max_close"],
+                    start_low=_reference_price(base),
+                    spike_index=i,
+                    accepted=False,
+                    reject_reason=reject,
+                    score=base["score"],
+                )
+            )
+            continue
+        ref = _reference_price(base)
+        reason = _entry_reject(closes, buy_i, ref, cfg)
+        signal = BuySignal(
+            index=buy_i,
+            close=closes[buy_i],
+            close_ts=bars[buy_i].close_ts,
+            multiple=multiple,
+            range_high=base["max_close"],
+            start_low=ref,
+            spike_index=i,
+            accepted=reason is None,
+            reject_reason=reason,
+            score=base["score"],
+        )
+        if reason:
+            rejected.append(signal)
+        else:
+            valid.append(signal)
+    by_buy: dict[int, BuySignal] = {}
+    for signal in valid:
+        kept = by_buy.get(signal.index)
+        if kept is None or signal.score > kept.score:
+            by_buy[signal.index] = signal
+    chosen = sorted(by_buy.values(), key=lambda item: item.index)
+    # 只交易最早一笔。后面的合格买点留在列表里，但标记为不是本窗口的第一笔。
+    if chosen:
+        earliest = chosen[0].index
+        chosen = [
+            signal if signal.index == earliest else BuySignal(
+                index=signal.index,
+                close=signal.close,
+                close_ts=signal.close_ts,
+                multiple=signal.multiple,
+                range_high=signal.range_high,
+                start_low=signal.start_low,
+                spike_index=signal.spike_index,
+                accepted=False,
+                reject_reason="not_earliest",
+                score=signal.score,
+            )
+            for signal in chosen
+        ]
+    return chosen + rejected
+
+
+def _prefixed(reason: str, partial_done: bool) -> str:
+    if partial_done and not reason.startswith("分批"):
+        return f"分批+40%后 {reason}"
+    return reason
+
+
+def step_hold(
+    entry: float,
+    max_close: float,
+    partial_done: bool,
+    qty: float,
+    original_qty: float,
+    close: float,
+    hours: float,
+    cfg: StrategyConfig,
+) -> tuple[float, bool, float, list[ExitAction]]:
+    """One 1h close. Stop, including breakeven, exits the whole remainder first.
+
+    Otherwise a first +40% close sells ``partial_fraction``. Trail then time
+    can flatten whatever is left on that same close. Trail outranks time.
+    """
+    if entry <= 0 or qty <= 0 or original_qty <= 0:
+        return max_close, partial_done, qty, []
+    max_close = max(max_close, close)
+    max_gain = (max_close - entry) / entry
+    gain = (close - entry) / entry
+    if max_gain >= cfg.breakeven_trigger_pct - 1e-12:
+        stopped = (entry - close) / entry >= -1e-12
+        stop_reason = BREAKEVEN
+    else:
+        stopped = (entry - close) / entry >= cfg.stop_pct - 1e-12
+        stop_reason = STOP_12
+    if stopped:
+        return max_close, partial_done, 0.0, [ExitAction(_prefixed(stop_reason, partial_done), qty, "exit")]
+
+    actions: list[ExitAction] = []
+    new_partial = partial_done
+    new_qty = qty
+    if (not partial_done) and gain >= cfg.partial_trigger_pct - 1e-12:
+        sell = min(original_qty * cfg.partial_fraction, new_qty)
+        if sell > 0:
+            actions.append(ExitAction(PARTIAL, sell, "partial"))
+            new_qty -= sell
+            new_partial = True
+    if new_qty > 0:
+        tightened = max_gain >= cfg.trail_tighten_trigger_pct - 1e-12
+        give = cfg.trail_tight_giveback_pct if tightened else cfg.trail_giveback_pct
+        drawdown = (max_close - close) / max_close if max_close > 0 else 0.0
+        if max_close > close and drawdown >= give - 1e-12:
+            reason = TRAIL_15 if tightened else TRAIL_20
+            actions.append(ExitAction(_prefixed(reason, new_partial), new_qty, "exit"))
+            new_qty = 0.0
+        elif hours >= cfg.time_exit_hours - 1e-12:
+            actions.append(ExitAction(_prefixed(TIME_120, new_partial), new_qty, "exit"))
+            new_qty = 0.0
+    return max_close, new_partial, new_qty, actions
+
+
+def plan_exit(
+    entry_price: float,
+    entry_ts: int,
+    original_qty: float,
+    path: list[tuple[int, float]],
+    cfg: StrategyConfig,
+) -> ExitPlan:
+    """Actions due on the last bar of ``path``.
+
+    ``path`` is every (close_ts, close) strictly after the buy. If an earlier
+    bar already flattened the virtual position, the last bar is a catch-up exit
+    so a missed hour still closes the real position.
+    """
+    if original_qty <= 0 or not path:
+        return ExitPlan(max_close=entry_price)
+    max_close = entry_price
+    partial_done = False
+    qty = original_qty
+    for n, (ts, close) in enumerate(path):
+        hours = (ts - entry_ts) / HOUR_MS
+        max_close, partial_done, qty, actions = step_hold(
+            entry_price, max_close, partial_done, qty, original_qty, close, hours, cfg
+        )
+        is_last = n == len(path) - 1
+        if not is_last and qty <= 0:
+            reason = actions[-1].reason if actions else STOP_12
+            return ExitPlan(actions=[ExitAction(reason, original_qty, "exit")], max_close=max_close, catchup=True)
+        if is_last:
+            return ExitPlan(actions=actions, max_close=max_close)
+    return ExitPlan(max_close=max_close)
+
+
+def replay_exits(
+    entry_price: float,
+    closes_after: list[float],
+    cfg: StrategyConfig,
+    *,
+    entry_ts: int = 0,
+    bar_ms: int = HOUR_MS,
+) -> list[dict]:
+    """Apply v1.1 exits to hourly closes after the buy. Each step is one hour."""
+    qty = 1.0
+    original = 1.0
+    max_close = entry_price
+    partial_done = False
+    events: list[dict] = []
+    for i, close in enumerate(closes_after):
+        if qty <= 0:
+            break
+        hours = (i + 1) * bar_ms / HOUR_MS
+        max_close, partial_done, qty, actions = step_hold(
+            entry_price, max_close, partial_done, qty, original, close, hours, cfg
+        )
+        for action in actions:
+            events.append(
+                {
+                    "index": i,
+                    "close_ts": entry_ts + (i + 1) * bar_ms,
+                    "close": close,
+                    "reason": action.reason,
+                    "kind": action.kind,
+                    "qty": action.qty,
+                    "qty_remaining": qty if action.kind == "partial" else 0.0,
+                }
+            )
+    return events
+
+
+def _bars_for(history: History, cfg: StrategyConfig, as_of_ms: int | None) -> list[HBar]:
+    exec_ms = cfg.tf_exec_hours * HOUR_MS
+    horizon_ms = ohlcv_lookback_bars(cfg) * HOUR_MS
+    if as_of_ms is None:
+        source = history.klines
+    else:
+        closed, _in_progress = select_closed_klines(history.klines, exec_ms, as_of_ms, horizon_ms)
+        source = closed
+    bars: list[HBar] = []
+    normalized = normalize_klines(source)
+    quote_by_open = {}
+    for row in source:
+        if row and len(row) > 6:
+            try:
+                quote_by_open[int(row[0])] = float(row[6])
+            except (TypeError, ValueError):
+                continue
+    for ts, opened, high, low, close, volume in normalized:
+        if ts % exec_ms != 0:
+            continue
+        bars.append(
+                HBar(
+                    open_ts=ts,
+                    close_ts=ts + exec_ms,
+                    open=opened,
+                    high=high,
+                    low=low,
+                    close=close,
+                    volume=volume,
+                    quote_volume=quote_by_open.get(ts, 0.0),
+                )
+            )
+    return bars
 
 
 def simulate(
@@ -398,226 +470,294 @@ def simulate(
 ) -> tuple[Account, list[dict]]:
     """Replay 1h closes. Orders before ``trade_from_ts`` are not applied.
 
-    When ``as_of_ms`` is set, only a 1h bar that has already closed by that
-    instant can update pools, entries, exits, or equity. The open of the
-    in-progress hour may still fill the last closed bar. Bars older than the
-    swing window are ignored so a stray timestamp is not a decision time.
+    When ``as_of_ms`` is set, only a 1h bar that has already closed can update
+    entries, exits, or equity. Fills use that bar's close.
     """
     if account is None:
         account = fresh_account(cfg.initial_equity_binance, cfg.initial_equity_bitget)
-    views = _views(histories, cfg, as_of_ms)
-    by_id = {view.history.asset_id: view for view in views}
-    times = sorted({close_ts for view in views for close_ts, _close in view.exec_closes})
+    prepared = []
+    for history in histories:
+        bars = _bars_for(history, cfg, as_of_ms)
+        signals = [] if asset_block_reason(history, cfg) else buy_signals(bars, cfg)
+        by_index: dict[int, BuySignal] = {}
+        for sig in signals:
+            prev = by_index.get(sig.index)
+            # 同一根上既有合格又有被拒时，留下合格的那笔。
+            if prev is None or (sig.accepted and not prev.accepted):
+                by_index[sig.index] = sig
+        prepared.append((history, bars, by_index))
+    times = sorted({bar.close_ts for _h, bars, _s in prepared for bar in bars})
     events: list[dict] = []
-    pools = _Pools()
-    latest: dict[str, RegimePoint] = {}
-    regime_ms = cfg.tf_regime_hours * HOUR_MS
-    # Paper replays pass trade_from_ts. The synthetic start stamp would otherwise
-    # reuse the oldest kline in the batch, including a stray historical open.
     if times and trade_from_ts is None:
         initial = equity_event(account, {}, times[0] - HOUR_MS)
         initial["message"] = "回测起点"
         events.append(initial)
+    by_id = {history.asset_id: (history, bars, by_index) for history, bars, by_index in prepared}
     for ts in times:
         if as_of_ms is not None and ts > as_of_ms:
             continue
-        for view in views:
-            if ts in view.regime_by_close and ts % regime_ms == 0:
-                latest[view.history.asset_id] = view.regime_by_close[ts]
         trading = trade_from_ts is None or ts >= trade_from_ts
-        if trading:
-            events.extend(_exit_all(account, by_id, latest, ts, cfg))
-        held = set(account.positions)
-        change = _assign_pools(pools, views, latest, ts, held, cfg)
-        if change is not None and trading:
-            events.append(change)
-        if trading:
-            events.extend(_enter_all(account, pools, by_id, latest, ts, cfg))
-            mark = {}
-            for asset_id, pos in account.positions.items():
-                view = by_id.get(asset_id)
-                price = _close_at(view, ts) if view else None
-                if price is not None:
-                    pos.last_price = price
-                mark[asset_id] = pos.last_price
-            halt = apply_drawdown(account, mark, cfg)
-            if halt is not None:
-                halt["decision_ts"] = ts
-                events.append(halt)
-            events.append(equity_event(account, mark, ts))
+        if not trading:
+            continue
+        events.extend(_exit_all(account, by_id, ts, cfg))
+        events.extend(_enter_all(account, by_id, ts, cfg))
+        mark = {}
+        for asset_id, pos in account.positions.items():
+            found = by_id.get(asset_id)
+            price = _close_at(found[1], ts) if found else None
+            if price is not None:
+                pos.last_price = price
+            mark[asset_id] = pos.last_price
+        halt = apply_drawdown(account, mark, cfg)
+        if halt is not None:
+            halt["decision_ts"] = ts
+            events.append(halt)
+        events.append(equity_event(account, mark, ts))
     return account, events
 
 
-def _cash_exchange(exchange: str, cfg: StrategyConfig) -> str | None:
-    if exchange in {"binance", "bitget"}:
-        return exchange
-    if cfg.prefer_exchange in {"binance", "bitget"}:
-        return cfg.prefer_exchange
-    return "binance" if exchange == "binance" else None
+def _close_at(bars: list[HBar], ts: int) -> float | None:
+    for bar in bars:
+        if bar.close_ts == ts:
+            return bar.close
+    return None
 
 
-def _exit_all(account, by_id, latest, ts, cfg) -> list[dict]:
-    events = []
+def _path_until(bars: list[HBar], entry_ts: int, ts: int) -> list[tuple[int, float]]:
+    return [(bar.close_ts, bar.close) for bar in bars if entry_ts < bar.close_ts <= ts]
+
+
+def _remember_closed(account: Account, asset_id: str) -> None:
+    if asset_id not in account.closed_asset_ids:
+        account.closed_asset_ids.append(asset_id)
+
+
+def _exit_all(account: Account, by_id: dict, ts: int, cfg: StrategyConfig) -> list[dict]:
+    events: list[dict] = []
     for asset_id, pos in list(account.positions.items()):
-        view = by_id.get(asset_id)
-        if view is None:
+        found = by_id.get(asset_id)
+        if found is None:
             continue
-        closes = []
-        for close_ts, close in view.exec_closes:
-            if pos.entry_ts < close_ts <= ts:
-                closes.append(close)
-        if not closes:
+        _history, bars, _signals = found
+        path = _path_until(bars, pos.entry_ts, ts)
+        if not path or path[-1][0] != ts:
             continue
-        state = latest[asset_id].state if asset_id in latest else ""
-        reason = exit_reason_for_path(pos.entry_price, pos.prior_high, closes, state, cfg)
-        if reason is None:
-            pos.max_close = max(pos.max_close, closes[-1])
-            pos.last_price = closes[-1]
-            pos.bars_held = len(closes)
+        original = pos.original_qty or pos.qty
+        plan = plan_exit(pos.entry_price, pos.entry_ts, original, path, cfg)
+        pos.max_close = max(pos.max_close, plan.max_close)
+        if not plan.actions:
+            pos.last_price = path[-1][1]
             continue
-        fill_open = view.by_open.get(ts)
-        raw = fill_open[1] if fill_open else closes[-1]
-        fill = simulate_sell(raw, pos.qty, cfg)
-        account.cash[pos.exchange] = account.cash.get(pos.exchange, 0.0) + sell_proceeds(fill)
-        pnl = (fill.price - pos.entry_price) * pos.qty - pos.buy_fee - fill.fee
-        basis = pos.entry_price * pos.qty
+        if plan.catchup:
+            # Missed the flatten on an earlier close. Sell whatever is left now.
+            action = ExitAction(plan.actions[0].reason, pos.qty, "exit")
+            events.extend(_apply_action(account, pos, action, path[-1][1], ts, cfg, catchup=True))
+            continue
+        for action in plan.actions:
+            if pos.qty <= 0:
+                break
+            if action.kind == "partial" and pos.partial_done:
+                continue
+            events.extend(_apply_action(account, pos, action, path[-1][1], ts, cfg, catchup=False))
+    return events
+
+
+def _apply_action(
+    account: Account,
+    pos: Position,
+    action: ExitAction,
+    close: float,
+    ts: int,
+    cfg: StrategyConfig,
+    *,
+    catchup: bool,
+) -> list[dict]:
+    qty = pos.qty if action.kind == "exit" else min(action.qty, pos.qty)
+    if qty <= 0:
+        return []
+    fill = simulate_sell(close, qty, cfg)
+    account.cash[pos.exchange] = account.cash.get(pos.exchange, 0.0) + sell_proceeds(fill)
+    fee_part = pos.buy_fee * (qty / pos.qty) if pos.qty else 0.0
+    pnl = (fill.price - pos.entry_price) * qty - fee_part - fill.fee
+    pos.buy_fee -= fee_part
+    pos.qty -= qty
+    pos.realized_pnl += pnl
+    pos.last_price = close
+    pos.partial_done = pos.partial_done or action.kind == "partial"
+    if action.kind == "partial":
+        pos.partial_qty += qty
+        pos.partial_price = fill.price
+        pos.partial_fee += fill.fee
+    events = [
+        {
+            "kind": "signal",
+            "decision_ts": ts,
+            "action": "exit" if action.kind == "exit" else "partial",
+            "accepted": True,
+            "reason": action.reason,
+            "asset_id": pos.asset_id,
+            "symbol": pos.symbol,
+            "exchange": pos.exchange,
+            "signal_price": close,
+            "qty": qty,
+            "catchup": catchup,
+            "message": f"出场: {action.reason}",
+        },
+        {
+            "kind": "order",
+            "decision_ts": ts,
+            "side": "sell",
+            "order_type": "market",
+            "status": "filled",
+            "asset_id": pos.asset_id,
+            "symbol": pos.symbol,
+            "exchange": pos.exchange,
+            "qty": qty,
+            "signal_price": close,
+            "message": "卖出按这根 1h 收盘成交，不加滑点",
+        },
+        _fill_event(ts, pos.symbol, pos.exchange, pos.asset_id, fill, close),
+    ]
+    if action.kind == "partial" and pos.qty > 0:
         events.append(
             {
-                "kind": "signal",
+                "kind": "trade_partial",
                 "decision_ts": ts,
-                "action": "exit",
-                "accepted": True,
-                "reason": reason,
-                "asset_id": asset_id,
-                "symbol": pos.symbol,
-                "exchange": pos.exchange,
-                "signal_price": closes[-1],
-                "message": f"出场: {reason}",
-            }
-        )
-        events.append(
-            {
-                "kind": "order",
-                "decision_ts": ts,
-                "side": "sell",
-                "order_type": "market",
-                "status": "filled",
-                "asset_id": asset_id,
-                "symbol": pos.symbol,
-                "exchange": pos.exchange,
-                "qty": fill.qty,
-                "signal_price": closes[-1],
-                "message": "卖出不受滑点上限限制，按下一根 1h 开盘成交",
-            }
-        )
-        events.append(_fill_event(ts, pos.symbol, pos.exchange, asset_id, fill, closes[-1]))
-        events.append(
-            {
-                "kind": "state",
-                "decision_ts": ts,
-                "scope": "symbol",
-                "asset_id": asset_id,
-                "symbol": pos.symbol,
-                "exchange": pos.exchange,
-                "from": "long",
-                "to": "flat",
-                "reason": reason,
-            }
-        )
-        events.append(
-            {
-                "kind": "trade_closed",
-                "decision_ts": ts,
-                "asset_id": asset_id,
+                "asset_id": pos.asset_id,
                 "symbol": pos.symbol,
                 "exchange": pos.exchange,
                 "entry_ts": pos.entry_ts,
                 "exit_ts": ts,
                 "entry_price": pos.entry_price,
                 "exit_price": fill.price,
-                "qty": pos.qty,
-                "slippage_pct": 0.0,
-                "slippage_quote": 0.0,
-                "buy_fee": pos.buy_fee,
+                "qty": qty,
+                "qty_remaining": pos.qty,
+                "buy_fee_remaining": pos.buy_fee,
                 "sell_fee": fill.fee,
                 "pnl": pnl,
-                "pnl_pct": pnl / basis if basis else 0.0,
-                "exit_reason": reason,
-                "prior_high": pos.prior_high,
-                "entry_state": pos.entry_state,
+                "exit_reason": action.reason,
+                "message": "浮盈第一次到 +40%，按这根收盘卖出一半",
             }
         )
-        del account.positions[asset_id]
+        return events
+    basis = pos.entry_price * (pos.original_qty or qty)
+    events.append(
+        {
+            "kind": "state",
+            "decision_ts": ts,
+            "scope": "symbol",
+            "asset_id": pos.asset_id,
+            "symbol": pos.symbol,
+            "exchange": pos.exchange,
+            "from": "long",
+            "to": "flat",
+            "reason": action.reason,
+        }
+    )
+    events.append(
+        {
+            "kind": "trade_closed",
+            "decision_ts": ts,
+            "asset_id": pos.asset_id,
+            "symbol": pos.symbol,
+            "exchange": pos.exchange,
+            "entry_ts": pos.entry_ts,
+            "exit_ts": ts,
+            "entry_price": pos.entry_price,
+            "exit_price": fill.price,
+            "qty": pos.original_qty or qty,
+            "partial_qty": pos.partial_qty,
+            "partial_price": pos.partial_price,
+            "slippage_pct": 0.0,
+            "slippage_quote": 0.0,
+            "buy_fee": pos.entry_buy_fee or (pos.buy_fee + fee_part),
+            "sell_fee": pos.partial_fee + fill.fee,
+            "pnl": pos.realized_pnl,
+            "pnl_pct": pos.realized_pnl / basis if basis else 0.0,
+            "exit_reason": action.reason,
+            "entry_state": pos.entry_state,
+        }
+    )
+    _remember_closed(account, pos.asset_id)
+    del account.positions[pos.asset_id]
     return events
 
 
-def _enter_all(account, pools, by_id, latest, ts, cfg) -> list[dict]:
+def _enter_all(account: Account, by_id: dict, ts: int, cfg: StrategyConfig) -> list[dict]:
     if account.entry_halted:
         return []
-    events = []
-    ranked = sorted(pools.candidate.values(), key=lambda item: (-item.rank_return, item.asset_id))
-    for mem in ranked:
-        if mem.asset_id in account.positions:
+    pending = []
+    events: list[dict] = []
+    for asset_id, (history, bars, signals) in by_id.items():
+        if asset_id in account.positions or asset_id in account.closed_asset_ids:
             continue
+        for sig in signals.values():
+            if sig.close_ts != ts:
+                continue
+            if not sig.accepted:
+                events.append(
+                    {
+                        "kind": "signal",
+                        "decision_ts": ts,
+                        "action": "enter",
+                        "accepted": False,
+                        "reason": sig.reject_reason,
+                        "asset_id": asset_id,
+                        "symbol": history.symbol,
+                        "exchange": history.exchange,
+                        "signal_price": sig.close,
+                        "volume_multiple": sig.multiple,
+                        "range_high": sig.range_high,
+                        "start_low": sig.start_low,
+                        "message": f"买入被拒绝: {sig.reject_reason}",
+                    }
+                )
+                continue
+            pending.append((sig, history, bars))
+    pending.sort(key=lambda item: (-item[0].multiple, item[1].symbol, item[1].asset_id))
+    for sig, history, _bars in pending:
         if len(account.positions) >= cfg.max_positions:
-            break
-        if mem.rank_return < cfg.rank_min_return:
+            events.append(_reject_entry(ts, history, sig, "max_positions"))
             continue
-        view = by_id.get(mem.asset_id)
-        point = latest.get(mem.asset_id)
-        if view is None or point is None or point.state == "跌破":
-            continue
-        close = _close_at(view, ts)
-        if close is None:
-            continue
-        leg_closes = _closes_upto(view, ts)
-        prior = execution_prior_high(leg_closes, mem.anchor)
-        if prior is None or not (close > prior * (1.0 + cfg.breakout_margin_pct)):
-            continue
-        if not buy_slippage_ok(cfg.slippage_pct, cfg):
-            events.append(_reject(ts, mem, close, prior, "slippage_pct"))
-            continue
-        venue = mem.exchange if mem.exchange in account.cash else None
+        venue = history.exchange if history.exchange in account.cash else None
         if venue is None:
-            events.append(_reject(ts, mem, close, prior, "no_paper_venue"))
+            events.append(_reject_entry(ts, history, sig, "no_paper_venue"))
             continue
-        nxt = view.by_open.get(ts)
-        if nxt is None:
-            continue
-        next_open = nxt[1]
-        slipped = next_open * (1.0 + cfg.slippage_pct)
-        equity = equity_by_exchange(account, {i: p.last_price for i, p in account.positions.items()}).get(venue, 0.0)
+        slipped = sig.close * (1.0 + cfg.slippage_pct)
         equity = account.cash.get(venue, 0.0) + sum(
             p.qty * p.last_price for p in account.positions.values() if p.exchange == venue
         )
         qty = size_qty(account.cash.get(venue, 0.0), equity, slipped, cfg)
-        fill = simulate_buy(next_open, qty, cfg)
+        fill = simulate_buy(sig.close, qty, cfg)
         if fill is None:
-            events.append(_reject(ts, mem, close, prior, "insufficient_cash"))
+            events.append(_reject_entry(ts, history, sig, "insufficient_cash"))
             continue
         cost = buy_cost(fill)
         if cost > account.cash.get(venue, 0.0) + 1e-9:
-            events.append(_reject(ts, mem, close, prior, "insufficient_cash"))
+            events.append(_reject_entry(ts, history, sig, "insufficient_cash"))
             continue
         account.cash[venue] = account.cash.get(venue, 0.0) - cost
         pos = Position(
-            asset_id=mem.asset_id,
-            symbol=mem.symbol,
+            asset_id=history.asset_id,
+            symbol=history.symbol,
             exchange=venue,
             qty=fill.qty,
             entry_price=fill.price,
             entry_ts=ts,
-            prior_high=prior,
+            prior_high=sig.range_high,
             stop_price=fill.price * (1.0 - cfg.stop_pct),
             max_close=fill.price,
-            last_price=close,
-            signal_price=close,
+            last_price=sig.close,
+            signal_price=sig.close,
             buy_fee=fill.fee,
-            entry_state=mem.state,
-            breakout_level=prior,
-            peak_high=prior,
+            entry_buy_fee=fill.fee,
+            entry_state="v1.1",
+            breakout_level=sig.range_high,
+            peak_high=sig.range_high,
+            original_qty=fill.qty,
+            volume_multiple=sig.multiple,
         )
-        account.positions[mem.asset_id] = pos
+        account.positions[history.asset_id] = pos
         events.extend(
             [
                 {
@@ -625,45 +765,47 @@ def _enter_all(account, pools, by_id, latest, ts, cfg) -> list[dict]:
                     "decision_ts": ts,
                     "action": "enter",
                     "accepted": True,
-                    "reason": "breakout",
-                    "asset_id": mem.asset_id,
-                    "symbol": mem.symbol,
+                    "reason": "v1.1_breakout",
+                    "asset_id": history.asset_id,
+                    "symbol": history.symbol,
                     "exchange": venue,
-                    "signal_price": close,
-                    "prior_high": prior,
-                    "entry_state": mem.state,
-                    "rank_return": mem.rank_return,
-                    "message": "候选池内收盘有效突破前高",
+                    "signal_price": sig.close,
+                    "range_high": sig.range_high,
+                    "start_low": sig.start_low,
+                    "volume_multiple": sig.multiple,
+                    "spike_index": sig.spike_index,
+                    "message": "收盘突破第一次放量所在盘整的最高收盘",
                 },
                 {
                     "kind": "order",
                     "decision_ts": ts,
                     "side": "buy",
-                    "order_type": "market_ioc",
+                    "order_type": "market",
                     "status": "filled",
-                    "asset_id": mem.asset_id,
-                    "symbol": mem.symbol,
+                    "asset_id": history.asset_id,
+                    "symbol": history.symbol,
                     "exchange": venue,
                     "qty": fill.qty,
-                    "signal_price": close,
+                    "signal_price": sig.close,
+                    "message": "买入按这根 1h 收盘成交",
                 },
-                _fill_event(ts, mem.symbol, venue, mem.asset_id, fill, next_open),
+                _fill_event(ts, history.symbol, venue, history.asset_id, fill, sig.close),
                 {
                     "kind": "state",
                     "decision_ts": ts,
                     "scope": "symbol",
-                    "asset_id": mem.asset_id,
-                    "symbol": mem.symbol,
+                    "asset_id": history.asset_id,
+                    "symbol": history.symbol,
                     "exchange": venue,
                     "from": "flat",
                     "to": "long",
-                    "reason": "breakout",
+                    "reason": "v1.1_breakout",
                 },
                 {
                     "kind": "trade_open",
                     "decision_ts": ts,
-                    "asset_id": mem.asset_id,
-                    "symbol": mem.symbol,
+                    "asset_id": history.asset_id,
+                    "symbol": history.symbol,
                     "exchange": venue,
                     "entry_ts": ts,
                     "entry_price": fill.price,
@@ -671,28 +813,40 @@ def _enter_all(account, pools, by_id, latest, ts, cfg) -> list[dict]:
                     "slippage_pct": fill.slippage_pct,
                     "slippage_quote": fill.slippage_quote,
                     "buy_fee": fill.fee,
-                    "signal_price": close,
-                    "prior_high": prior,
-                    "entry_state": mem.state,
+                    "signal_price": sig.close,
+                    "prior_high": sig.range_high,
+                    "entry_state": "v1.1",
                     "stop_price": pos.stop_price,
+                    "volume_multiple": sig.multiple,
+                    "spike_close_ts": _spike_ts(by_id, history.asset_id, sig),
                 },
             ]
         )
     return events
 
 
-def _reject(ts, mem, close, prior, reason) -> dict:
+def _spike_ts(by_id: dict, asset_id: str, sig: BuySignal) -> int:
+    found = by_id.get(asset_id)
+    if found is None:
+        return sig.close_ts
+    bars = found[1]
+    if 0 <= sig.spike_index < len(bars):
+        return bars[sig.spike_index].close_ts
+    return sig.close_ts
+
+
+def _reject_entry(ts: int, history: History, sig: BuySignal, reason: str) -> dict:
     return {
         "kind": "signal",
         "decision_ts": ts,
         "action": "enter",
         "accepted": False,
         "reason": reason,
-        "asset_id": mem.asset_id,
-        "symbol": mem.symbol,
-        "exchange": mem.exchange,
-        "signal_price": close,
-        "prior_high": prior,
+        "asset_id": history.asset_id,
+        "symbol": history.symbol,
+        "exchange": history.exchange,
+        "signal_price": sig.close,
+        "volume_multiple": sig.multiple,
         "message": f"买入被拒绝: {reason}",
     }
 

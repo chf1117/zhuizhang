@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,14 @@ class Position:
     entry_state: str = ""
     peak_high: float = 0.0
     breakout_level: float = 0.0
+    original_qty: float = 0.0
+    partial_done: bool = False
+    partial_qty: float = 0.0
+    partial_price: float = 0.0
+    partial_fee: float = 0.0
+    realized_pnl: float = 0.0
+    volume_multiple: float = 0.0
+    entry_buy_fee: float = 0.0
 
 
 @dataclass
@@ -55,6 +63,8 @@ class Account:
     run_id: str = ""
     resume_epoch: int = 0
     last_drawdown_pct: float = 0.0
+    # Full exits are not re-entered. Persisted with the paper account.
+    closed_asset_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -69,11 +79,16 @@ class Account:
             "run_id": self.run_id,
             "resume_epoch": self.resume_epoch,
             "last_drawdown_pct": self.last_drawdown_pct,
+            "closed_asset_ids": list(self.closed_asset_ids),
         }
 
     @classmethod
     def from_dict(cls, raw: dict) -> Account:
-        positions = {k: Position(**v) for k, v in raw.get("positions", {}).items()}
+        known = {item.name for item in fields(Position)}
+        positions = {}
+        for key, value in raw.get("positions", {}).items():
+            payload = {name: item for name, item in value.items() if name in known}
+            positions[key] = Position(**payload)
         reentry = {str(k): int(v) for k, v in raw.get("reentry_after", {}).items()}
         return cls(
             cash={k: float(v) for k, v in raw.get("cash", {}).items()},
@@ -87,6 +102,7 @@ class Account:
             run_id=str(raw.get("run_id", "")),
             resume_epoch=int(raw.get("resume_epoch", 0)),
             last_drawdown_pct=float(raw.get("last_drawdown_pct", 0.0)),
+            closed_asset_ids=[str(item) for item in raw.get("closed_asset_ids", [])],
         )
 
 
