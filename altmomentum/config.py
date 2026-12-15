@@ -77,9 +77,18 @@ V11_PARAMETER_NAMES = (
     "slippage_pct",
     "volume_multiple",
     "consol_min_bars",
-    "consol_max_bars",
-    "slight_rise_pct",
-    "flat_floor_pct",
+    "sideways_amp",
+    "sideways_net_abs",
+    "mild_up_amp",
+    "mild_up_net_lo",
+    "mild_up_net_hi",
+    "breakout_follow_bars",
+    "dump_after_spike_pct",
+    "prior_dump_bar",
+    "prior_dump_lookback",
+    "prior_dip_pct",
+    "prior_rebound_pct",
+    "min_quote_volume_24h",
     "max_extension_pct",
     "max_buy_bar_return",
     "breakeven_trigger_pct",
@@ -93,6 +102,14 @@ V11_PARAMETER_NAMES = (
 )
 
 V11_STRATEGY_KEYS = V11_PARAMETER_NAMES + _SHARED_IMPL_KEYS + ("etf_symbols",)
+
+OPTIONAL_RUNTIME_KEYS = (
+    "kline_db_path",
+    "api_host",
+    "api_port",
+    "request_gap_seconds",
+    "tail_bars",
+)
 
 RUNTIME_KEYS = (
     "timezone",
@@ -188,6 +205,18 @@ class StrategyConfig:
     setup_lookback: str = "14d"
     setup_lookback_bars: int = 336
     etf_symbols: frozenset[str] = field(default_factory=frozenset)
+    sideways_amp: float = 0.08
+    sideways_net_abs: float = 0.03
+    mild_up_amp: float = 0.20
+    mild_up_net_lo: float = 0.03
+    mild_up_net_hi: float = 0.18
+    breakout_follow_bars: int = 12
+    dump_after_spike_pct: float = 0.08
+    prior_dump_bar: float = 0.12
+    prior_dump_lookback: int = 6
+    prior_dip_pct: float = 0.10
+    prior_rebound_pct: float = 0.08
+    min_quote_volume_24h: float = 0.0
 
     def to_public_dict(self) -> dict:
         if self.strategy_id == "v1.1":
@@ -255,9 +284,18 @@ class StrategyConfig:
             "slippage_pct": self.slippage_pct,
             "volume_multiple": self.volume_multiple,
             "consol_min_bars": self.consol_min_bars,
-            "consol_max_bars": self.consol_max_bars,
-            "slight_rise_pct": self.slight_rise_pct,
-            "flat_floor_pct": self.flat_floor_pct,
+            "sideways_amp": self.sideways_amp,
+            "sideways_net_abs": self.sideways_net_abs,
+            "mild_up_amp": self.mild_up_amp,
+            "mild_up_net_lo": self.mild_up_net_lo,
+            "mild_up_net_hi": self.mild_up_net_hi,
+            "breakout_follow_bars": self.breakout_follow_bars,
+            "dump_after_spike_pct": self.dump_after_spike_pct,
+            "prior_dump_bar": self.prior_dump_bar,
+            "prior_dump_lookback": self.prior_dump_lookback,
+            "prior_dip_pct": self.prior_dip_pct,
+            "prior_rebound_pct": self.prior_rebound_pct,
+            "min_quote_volume_24h": self.min_quote_volume_24h,
             "max_extension_pct": self.max_extension_pct,
             "max_buy_bar_return": self.max_buy_bar_return,
             "breakeven_trigger_pct": self.breakeven_trigger_pct,
@@ -300,6 +338,11 @@ class RuntimeConfig:
     exchanges: tuple[str, ...]
     request_timeout_seconds: int
     universe_file: str | None
+    kline_db_path: str = "data/klines.sqlite"
+    api_host: str = "127.0.0.1"
+    api_port: int = 8765
+    request_gap_seconds: float = 0.08
+    tail_bars: int = 3
 
 
 @dataclass
@@ -328,6 +371,11 @@ class AppConfig:
                 "exchanges": list(self.runtime.exchanges),
                 "request_timeout_seconds": self.runtime.request_timeout_seconds,
                 "universe_file": self.runtime.universe_file,
+                "kline_db_path": self.runtime.kline_db_path,
+                "api_host": self.runtime.api_host,
+                "api_port": self.runtime.api_port,
+                "request_gap_seconds": self.runtime.request_gap_seconds,
+                "tail_bars": self.runtime.tail_bars,
             },
         }
 
@@ -340,9 +388,10 @@ def _upper_set(values: list) -> frozenset[str]:
     return frozenset(str(v).strip().upper() for v in values if str(v).strip())
 
 
-def _require(section: dict, keys: tuple[str, ...], name: str) -> None:
+def _require(section: dict, keys: tuple[str, ...], name: str, optional: tuple[str, ...] = ()) -> None:
+    allowed = set(keys) | set(optional)
     missing = [key for key in keys if key not in section]
-    extra = [key for key in section if key not in keys]
+    extra = [key for key in section if key not in allowed]
     if missing or extra:
         parts = []
         if missing:
@@ -508,9 +557,18 @@ def _strategy_v11(raw: dict) -> StrategyConfig:
         time_stop_exec_bars=1,
         volume_multiple=float(raw["volume_multiple"]),
         consol_min_bars=int(raw["consol_min_bars"]),
-        consol_max_bars=int(raw["consol_max_bars"]),
-        slight_rise_pct=float(raw["slight_rise_pct"]),
-        flat_floor_pct=float(raw["flat_floor_pct"]),
+        sideways_amp=float(raw["sideways_amp"]),
+        sideways_net_abs=float(raw["sideways_net_abs"]),
+        mild_up_amp=float(raw["mild_up_amp"]),
+        mild_up_net_lo=float(raw["mild_up_net_lo"]),
+        mild_up_net_hi=float(raw["mild_up_net_hi"]),
+        breakout_follow_bars=int(raw["breakout_follow_bars"]),
+        dump_after_spike_pct=float(raw["dump_after_spike_pct"]),
+        prior_dump_bar=float(raw["prior_dump_bar"]),
+        prior_dump_lookback=int(raw["prior_dump_lookback"]),
+        prior_dip_pct=float(raw["prior_dip_pct"]),
+        prior_rebound_pct=float(raw["prior_rebound_pct"]),
+        min_quote_volume_24h=float(raw["min_quote_volume_24h"]),
         max_extension_pct=float(raw["max_extension_pct"]),
         max_buy_bar_return=float(raw["max_buy_bar_return"]),
         breakeven_trigger_pct=float(raw["breakeven_trigger_pct"]),
@@ -554,10 +612,12 @@ def _validate_strategy(cfg: StrategyConfig) -> None:
         raise ValueError("position_pct 必须在 (0, 1] 内")
     if cfg.volume_multiple < 1:
         raise ValueError("volume_multiple 至少为 1")
-    if cfg.consol_min_bars < 2 or cfg.consol_max_bars < cfg.consol_min_bars:
-        raise ValueError("consol_min_bars 至少为 2，且不能大于 consol_max_bars")
-    if not -0.5 < cfg.flat_floor_pct < cfg.slight_rise_pct < 1:
-        raise ValueError("flat_floor_pct 必须小于 slight_rise_pct，且微涨幅度小于 1")
+    if cfg.consol_min_bars < 2 or cfg.setup_lookback_bars < cfg.consol_min_bars:
+        raise ValueError("盘整最短根数必须小于回看窗口")
+    if cfg.breakout_follow_bars < 1 or cfg.prior_dump_lookback < 1:
+        raise ValueError("突破窗口和先大跌回看至少为 1 根")
+    if cfg.min_quote_volume_24h < 0:
+        raise ValueError("min_quote_volume_24h 不能为负")
     for name, value in (
         ("max_extension_pct", cfg.max_extension_pct),
         ("max_buy_bar_return", cfg.max_buy_bar_return),
@@ -576,7 +636,7 @@ def _validate_strategy(cfg: StrategyConfig) -> None:
 
 
 def runtime_from_dict(raw: dict) -> RuntimeConfig:
-    _require(raw, RUNTIME_KEYS, "runtime")
+    _require(raw, RUNTIME_KEYS, "runtime", optional=OPTIONAL_RUNTIME_KEYS)
     universe_file = raw["universe_file"]
     if universe_file is not None:
         universe_file = str(universe_file)
@@ -604,6 +664,11 @@ def runtime_from_dict(raw: dict) -> RuntimeConfig:
         exchanges=exchanges,
         request_timeout_seconds=int(raw["request_timeout_seconds"]),
         universe_file=universe_file,
+        kline_db_path=str(raw.get("kline_db_path") or "data/klines.sqlite"),
+        api_host=str(raw.get("api_host") or "127.0.0.1"),
+        api_port=int(raw.get("api_port") or 8765),
+        request_gap_seconds=float(raw.get("request_gap_seconds") if raw.get("request_gap_seconds") is not None else 0.08),
+        tail_bars=int(raw.get("tail_bars") or 3),
     )
 
 

@@ -17,7 +17,7 @@
 
 全部判断用 **1 小时收盘**。
 
-- **买**：横盘或微涨之后，取盘整里第一次放量（成交额至少是紧挨着安静段平均的 2 倍，更大也买）。收盘突破这段最高收盘就买，不等下一根确认。买入价离盘整低点超过 +25%、买入这根收盘涨幅 ≥ 15%、退市标签、代币化股票和 ETF，不买。
+- **买**：全市场合格的现货 USDT 每小时都扫，不看涨幅榜。盘整最短 12 根、最长回看 7 天；横盘振幅不超过 8%，微涨振幅不超过 20%。取最早一次放量（成交额至少是盘整段均量的 2 倍）。放量根或其后 12 根内收盘突破盘整最高收盘就买。离起点超过 +25%、买入根涨幅 ≥ 15%、放量后先跌 8%、先大跌再拉起、退市或停牌、币安 Monitoring、Bitget 小写开头的股票代币，不买。
 - **卖**：收盘跌破买入价 12% 止损。最高浮盈到过 +20% 后，止损改到买入价。第一次到 +40% 卖一半。其余仓位从买入以来最高收盘回撤 20% 卖出；最高浮盈到过 +50% 后，回撤改成 15%。买入满 120 小时，剩下的按那根收盘全部卖掉。同一根里止损优先。卖完不买回。
 - **仓位**：该交易所纸面权益的 5% 一笔，最多同时 5 只。
 
@@ -50,39 +50,54 @@ python -m pip install -e ".[dev]"
 
 纸交易和回测不需要 API key、token 或交易所凭证。不要把密钥写进配置、Docker、日志、样本或仓库。`config/default.yaml` 里没有密钥字段；CoinGecko 与两家交易所都走公开接口。
 
-## 在云服务器上部署并启动 v1.1 纸交易
+## 在云服务器上部署并启动
 
-下面的命令要在你自己的服务器、仓库根目录里执行。这里的改动不会替你启动进程。
-
-先把 v1.1 分支拉下来并装好依赖（二选一）。合并进 `main` 之后，把下面的 `git checkout` 换成 `git checkout main && git pull origin main`。
-
-Docker：
+这台服务器没有 Docker。在仓库根目录用已经装好的 `.venv`，自己执行下面的命令。合并进 `main` 之后，把 `git checkout` 换成 `git checkout main && git pull origin main`。
 
 ```bash
 git fetch origin
 git checkout cursor/v11-paper-strategy-7a8b
-docker compose up -d --build
-docker compose logs -f paper
-```
-
-`docker-compose.yml` 里的 `paper` 服务就是长驻进程，命令等价于：
-
-```bash
-python -m altmomentum paper --config config/default.yaml
-```
-
-容器环境变量 `TZ=Asia/Jakarta` 只影响系统时区。日志里的 `ts` 仍然是 `+08:00`。`restart: unless-stopped` 会在 Docker 守护进程拉起后自动重启这个容器。
-
-不用 Docker：
-
-```bash
-git fetch origin
-git checkout cursor/v11-paper-strategy-7a8b
-python3 -m venv .venv
+git pull origin cursor/v11-paper-strategy-7a8b
 . .venv/bin/activate
 python -m pip install -e .
-python -m altmomentum paper --config config/default.yaml
+mkdir -p logs data
 ```
+
+先把合格币最近 7 天的 1 小时 K 线补进本地库。只拉库里缺的部分，中断后重跑会接着补。纸交易每小时只再拉每只币最近 3 根，所以这一步要先做，否则盘整长度不够，不会开仓。
+
+```bash
+python -m altmomentum fetch-history --config config/default.yaml --days 7
+```
+
+只补一只或一家交易所：
+
+```bash
+python -m altmomentum fetch-history --config config/default.yaml --days 7 --exchange binance --symbol BTC/USDT
+```
+
+纸交易（长驻，上海时间记账，不下真单）：
+
+```bash
+nohup python -m altmomentum paper --config config/default.yaml >> logs/paper.out 2>&1 &
+```
+
+本机下载接口，默认只听 `127.0.0.1:8765`：
+
+```bash
+nohup python -m altmomentum serve --config config/default.yaml >> logs/api.out 2>&1 &
+```
+
+```bash
+curl -s http://127.0.0.1:8765/v1/coverage
+curl -s -X POST http://127.0.0.1:8765/v1/downloads \
+  -H 'Content-Type: application/json' \
+  -d '{"days":7}'
+curl -s http://127.0.0.1:8765/v1/downloads/<任务id>
+```
+
+POST 的 JSON 还可以加 `"exchange":"binance"` 和 `"symbols":["BTC/USDT"]`。`GET /v1/coverage` 列出每只币的第一根、最后一根和根数。
+
+停掉进程用 `kill` 对应的 pid。不要用 `docker compose`，这台机器上没有 Docker 守护进程。仓库里的 `docker-compose.yml` 只留给以后有 Docker 的环境。
 
 只跑一轮，检查公共行情是否通（会写下面的状态文件，但进程马上退出）：
 
@@ -116,9 +131,11 @@ python -m altmomentum paper --config config/default.yaml --reset-account
 
 | 路径 | 内容 |
 |---|---|
-| `logs/altmomentum.jsonl` | 每一行一个 JSON 事件。`ts` 是上海时间。买入、分批、平仓、权益、错误都在这里。 |
-| `data/altmomentum.sqlite` | 运行、事件、成交、权益曲线，以及纸面账户（`runtime_state` 里的 `paper_account`，含持仓和 `closed_asset_ids`）。 |
-| `data/cache/universe.json` | CoinGecko 宇宙缓存。 |
+| `logs/altmomentum.jsonl` | 每一行一个 JSON 事件。`ts` 是上海时间。每小时有一条 `cycle`：扫了多少只、请求多少次、失败多少、用了多少秒。 |
+| `logs/paper.out`、`logs/api.out` | `nohup` 的标准输出，不是策略账本。 |
+| `data/altmomentum.sqlite` | 运行、事件、成交、权益曲线，以及纸面账户（含持仓和 `closed_asset_ids`）。 |
+| `data/klines.sqlite` | 1 小时 K 线。主键是交易所、交易对、开盘时间。含成交额。下载任务也记在这里。 |
+| `data/cache/universe.json` | 旧的 CoinGecko 缓存。v1.1 选币不再读它。 |
 | `reports/<run_id>.md` 和 `reports/<run_id>.json` | `report` 或回测写出的摘要。 |
 
 分批卖出写事件 `trade_partial`（原因 `分批+40%`）。整笔结束写 `trade_closed`，`pnl_pct` 是含分批的加权收益，`qty` 是原始数量，`exit_reason` 是剩余仓位的最终原因。卖完之后该 `asset_id` 记在纸面账户的 `closed_asset_ids`，同一账户不再买回。
@@ -173,7 +190,13 @@ python -m altmomentum backtest --config config/default.yaml --history data/histo
 
 ccxt 调的就是这两个公开端点，不发送 API key。结果缓存在 `--out` 目录：`universe.json` 以及 `<交易所>/<SYMBOL_USDT>.json`。试下载可以加 `--max-assets 5`。
 
-纸交易每轮另外按 24 小时涨幅取前 `scan_top_n` 只，不是研究文档里的「每日前 5 首次上榜」。
+回测可以直接读 K 线库：
+
+```bash
+python -m altmomentum backtest --config config/default.yaml --store
+```
+
+纸交易每小时扫全部合格币，不是涨幅榜前 `scan_top_n`。这个字段还在配置里，只是不再用来选币。
 
 ## 改参数
 

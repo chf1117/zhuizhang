@@ -27,6 +27,32 @@ def load_fixture(path: str | Path, source_hours: int, bar_hours: int) -> list[As
     return [_series_from_item(item, source_hours, bar_hours) for item in raw["assets"]]
 
 
+def load_kline_store(path: str | Path, source_hours: int, bar_hours: int) -> list[AssetSeries]:
+    """从本地 1h K 线库读出全部交易对，供回测使用。"""
+    from altmomentum.kline_store import KlineStore
+
+    store = KlineStore(path)
+    try:
+        series: list[AssetSeries] = []
+        for row in store.coverage():
+            klines = store.load(row["exchange"], row["symbol"])
+            base = str(row["symbol"]).split("/")[0]
+            series.append(
+                _make_series(
+                    f"ticker:{base}",
+                    row["symbol"],
+                    row["exchange"],
+                    0,
+                    klines,
+                    source_hours,
+                    bar_hours,
+                )
+            )
+        return series
+    finally:
+        store.close()
+
+
 def load_history_dir(path: str | Path, source_hours: int, bar_hours: int) -> list[AssetSeries]:
     root = Path(path)
     raw = json.loads((root / "universe.json").read_text(encoding="utf-8"))

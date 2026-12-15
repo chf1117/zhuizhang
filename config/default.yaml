@@ -9,6 +9,7 @@ strategy:
   tf_exec: 1h
   exchanges: [binance, bitget]
   scan_period: 1d
+  # 保留字段，纸交易不再用涨幅榜名额选币。全市场合格币每小时都扫。
   scan_top_n: 30
   # 初始止损：收盘跌破买入价 12%。到过 +20% 后止损上移到买入价。
   stop_pct: 0.12
@@ -18,14 +19,24 @@ strategy:
   max_drawdown_pct: 0.15
   # v1.1 按信号那根 1h 收盘成交。默认不加买入滑点，和规则回放一致。
   slippage_pct: 0
-  # 放量倍数 = 放量根成交额 / 紧挨着的横盘或缩量段平均成交额。没有上限。
+  # 放量倍数 = 放量根成交额 / 盘整段平均成交额。没有上限。取最早的合格买点。
   volume_multiple: 2
-  consol_min_bars: 6
-  consol_max_bars: 48
-  # 横盘或微涨：段内净涨跌在 flat_floor 到 slight_rise 之间，高低振幅不超过 slight_rise。
-  slight_rise_pct: 0.12
-  flat_floor_pct: -0.03
-  # 买入价相对盘整低点超过 +25% 不买。刚好 +25% 仍买。
+  consol_min_bars: 12
+  # 横盘：振幅<=8% 且 |净变化|<=3%。微涨：振幅<=20% 且净涨 3%~18%。
+  sideways_amp: 0.08
+  sideways_net_abs: 0.03
+  mild_up_amp: 0.20
+  mild_up_net_lo: 0.03
+  mild_up_net_hi: 0.18
+  breakout_follow_bars: 12
+  dump_after_spike_pct: 0.08
+  prior_dump_bar: 0.12
+  prior_dump_lookback: 6
+  prior_dip_pct: 0.10
+  prior_rebound_pct: 0.08
+  # 24h 成交额下限。0 表示关闭。
+  min_quote_volume_24h: 0
+  # 买入价相对起点超过 +25% 不买。横盘起点是盘整中位收盘，微涨起点是盘整最低收盘。
   max_extension_pct: 0.25
   # 买入根收盘相对上一根收盘 ≥ 15% 不买。
   max_buy_bar_return: 0.15
@@ -36,7 +47,8 @@ strategy:
   trail_tighten_trigger_pct: 0.50
   trail_tight_giveback_pct: 0.15
   time_exit_hours: 120
-  setup_lookback: 14d
+  # 盘整向前最多看 7 天。
+  setup_lookback: 7d
   # 手续费只记账，不参与买卖条件。约 0.10%。纸面权益各 1000。两边都有时用币安。
   taker_fee_pct: 0.001
   initial_equity_binance: 1000
@@ -134,3 +146,9 @@ runtime:
   exchanges: [binance, bitget]
   request_timeout_seconds: 20
   universe_file: null
+  kline_db_path: data/klines.sqlite
+  api_host: 127.0.0.1
+  api_port: 8765
+  # 全市场每小时拉最近几根时的请求间隔，避免打满公开接口。
+  request_gap_seconds: 0.08
+  tail_bars: 3

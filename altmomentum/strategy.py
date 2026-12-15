@@ -10,6 +10,7 @@ the asset is not bought again on this account.
 
 from __future__ import annotations
 
+import statistics
 from dataclasses import dataclass, field
 
 from altmomentum.bars import normalize_klines, select_closed_klines
@@ -36,9 +37,13 @@ class HBar:
     low: float
     close: float
     volume: float
+    # 交易所给出的成交额。缺省时用基础成交量 × 收盘价。
+    quote_volume: float = 0.0
 
     @property
     def quote(self) -> float:
+        if self.quote_volume > 0:
+            return self.quote_volume
         return self.volume * self.close
 
 
@@ -63,15 +68,8 @@ class BuySignal:
     spike_index: int
     accepted: bool
     reject_reason: str | None = None
-
-
-@dataclass(frozen=True)
-class _Setup:
-    start: int
-    spike: int
-    range_high: float
-    start_low: float
-    multiple: float
+    # (横盘优先, 盘整越长越好, 振幅越小越好)。同一根买入有多个放量时取最高分。
+    score: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -89,8 +87,8 @@ class ExitPlan:
 
 
 def ohlcv_lookback_bars(cfg: StrategyConfig) -> int:
-    """1h bars covering the setup lookback, the quiet segment, and a small buffer."""
-    return cfg.setup_lookback_bars + cfg.consol_max_bars + 2
+    """盘整回看 + 放量后的突破窗口 + 先大跌检查 + 少量余量。"""
+    return cfg.setup_lookback_bars + cfg.breakout_follow_bars + cfg.prior_dump_lookback + 2
 
 
 def asset_block_reason(history: History, cfg: StrategyConfig) -> str | None:
@@ -112,130 +110,194 @@ def asset_block_reason(history: History, cfg: StrategyConfig) -> str | None:
     return None
 
 
-def _segment_ok(closes: list[float], quotes: list[float], start: int, end: int, cfg: StrategyConfig) -> bool:
-    """Quiet segment [start, end) is flat or slightly rising, and volume is flat or shrinking."""
-    n = end - start
-    if n < cfg.consol_min_bars or n > cfg.consol_max_bars:
-        return False
-    window = closes[start:end]
-    vols = quotes[start:end]
-    lo = min(window)
-    hi = max(window)
-    if lo <= 0 or window[0] <= 0:
-        return False
-    if (hi - lo) / lo > cfg.slight_rise_pct + 1e-12:
-        return False
-    net = window[-1] / window[0] - 1.0
-    if net < cfg.flat_floor_pct - 1e-12 or net > cfg.slight_rise_pct + 1e-12:
-        return False
-    mid = n // 2
-    first = vols[:mid]
-    second = vols[mid:]
-    if not first or not second:
-        return False
-    avg_first = sum(first) / len(first)
-    avg_second = sum(second) / len(second)
-    if avg_first <= 0:
-        return False
-    # Flat or shrinking quote volume. A slight price rise lifts 成交额 even when
-    # base volume is unchanged, so the later half may be louder by slight_rise_pct.
-    # A real expansion (the later half much louder) is not the quiet segment.
-    return avg_second <= avg_first * (1.0 + max(cfg.slight_rise_pct, 0.0) + 1e-12)
+def classify_base(closes: list[float], cfg: StrategyConfig) -> tuple[str | None, float | None, float | None, float | None]:
+    """横盘或微涨。净跌超过 3% 不是盘整。与研究脚本 classify_base 一致。"""
+    if len(closes) < cfg.consol_min_bars:
+        return None, None, None, None
+    mid = statistics.median(closes)
+    if not mid or mid <= 0:
+        return None, None, None, None
+    amp = (max(closes) - min(closes)) / mid
+    net = closes[-1] / closes[0] - 1.0
+    if net < -cfg.sideways_net_abs:
+        return None, amp, net, mid
+    if amp <= cfg.sideways_amp and abs(net) <= cfg.sideways_net_abs:
+        return "横盘", amp, net, mid
+    if amp <= cfg.mild_up_amp and cfg.mild_up_net_lo <= net <= cfg.mild_up_net_hi:
+        return "微涨", amp, net, mid
+    if amp <= cfg.sideways_amp and cfg.mild_up_net_lo < net <= cfg.mild_up_net_hi:
+        return "微涨", amp, net, mid
+    return None, amp, net, mid
 
 
-def _quiet_start(closes: list[float], quotes: list[float], spike: int, cfg: StrategyConfig) -> int | None:
-    """Longest valid quiet segment that ends at the spike bar."""
-    max_n = min(cfg.consol_max_bars, spike)
-    for n in range(max_n, cfg.consol_min_bars - 1, -1):
-        start = spike - n
-        if _segment_ok(closes, quotes, start, spike, cfg):
-            return start
-    return None
+def find_base_before(closes: list[float], quotes: list[float], spike_i: int, cfg: StrategyConfig) -> dict | None:
+    """放量根之前的盘整。多种长度里，横盘优于微涨，其次更长，其次振幅更小。"""
+    end = spike_i - 1
+    if end < cfg.consol_min_bars - 1:
+        return None
+    best = None
+    longest = min(cfg.setup_lookback_bars, end + 1)
+    for length in range(cfg.consol_min_bars, longest + 1):
+        start = end - length + 1
+        window = closes[start : end + 1]
+        kind, amp, net, mid = classify_base(window, cfg)
+        if not kind or amp is None or mid is None:
+            continue
+        quote_window = quotes[start : end + 1]
+        cand = {
+            "type": kind,
+            "start_i": start,
+            "end_i": end,
+            "len_h": length,
+            "amp": amp,
+            "net": net,
+            "mid_close": mid,
+            "min_close": min(window),
+            "max_close": max(window),
+            "avg_quote": sum(quote_window) / length,
+            "score": (1 if kind == "横盘" else 0, length, -amp),
+        }
+        if best is None or cand["score"] > best["score"]:
+            best = cand
+    return best
 
 
-def _buy_reject_reason(closes: list[float], index: int, start_low: float, cfg: StrategyConfig) -> str | None:
-    if index <= 0 or start_low <= 0:
+def prior_dump(closes: list[float], idx: int, cfg: StrategyConfig) -> bool:
+    """买入根之前 6 根里有单根跌幅 ≥12%，或先跌 10% 再拉起 ≥8%。"""
+    lo = max(0, idx - cfg.prior_dump_lookback)
+    for k in range(lo + 1, idx + 1):
+        prev = closes[k - 1]
+        if prev <= 0:
+            continue
+        change = closes[k] / prev - 1.0
+        if change <= -cfg.prior_dump_bar:
+            return True
+    if idx >= 1 and idx > lo and closes[lo] > 0:
+        window_low = min(closes[k] for k in range(lo, idx))
+        rebound = closes[idx] / closes[idx - 1] - 1.0
+        if window_low <= closes[lo] * (1.0 - cfg.prior_dip_pct) and rebound >= cfg.prior_rebound_pct:
+            return True
+    return False
+
+
+def resolve_breakout(closes: list[float], spike_i: int, base_high: float, cfg: StrategyConfig) -> tuple[int | None, str | None]:
+    """放量根本身破高，或其后 12 根内破高。破高前收盘跌到放量收盘的 8% 以下则拒绝。"""
+    if closes[spike_i] > base_high:
+        return spike_i, None
+    spike_close = closes[spike_i]
+    min_after = spike_close
+    dumped = False
+    last = min(spike_i + 1 + cfg.breakout_follow_bars, len(closes))
+    floor = spike_close * (1.0 - cfg.dump_after_spike_pct)
+    for j in range(spike_i + 1, last):
+        min_after = min(min_after, closes[j])
+        if closes[j] <= floor:
+            dumped = True
+        if closes[j] > base_high:
+            if dumped or min_after <= floor:
+                return None, "放量后下跌再破高"
+            return j, None
+    return None, "放量后未在12根内收盘破高"
+
+
+def _entry_reject(closes: list[float], buy_i: int, ref: float, cfg: StrategyConfig) -> str | None:
+    if buy_i <= 0 or ref <= 0 or closes[buy_i - 1] <= 0:
         return "no_prev_close"
-    buy = closes[index]
-    prev = closes[index - 1]
-    if prev <= 0 or buy <= 0:
-        return "bad_price"
-    # 超过约 +25%：exactly +25% is still allowed.
-    if buy / start_low - 1.0 > cfg.max_extension_pct + 1e-12:
+    # 超过 +25% 不买。刚好 +25% 仍买。横盘用中位收盘，微涨用最低收盘。
+    if closes[buy_i] / ref - 1.0 > cfg.max_extension_pct + 1e-9:
         return "extension"
-    # 买入根单根涨幅 ≥ 15%，按收盘对上一根收盘。
-    if buy / prev - 1.0 >= cfg.max_buy_bar_return - 1e-12:
+    if closes[buy_i] / closes[buy_i - 1] - 1.0 >= cfg.max_buy_bar_return - 1e-12:
         return "buy_bar_return"
+    if prior_dump(closes, buy_i, cfg):
+        return "prior_dump"
     return None
+
+
+def _reference_price(base: dict) -> float:
+    if base["type"] == "横盘":
+        return float(base["mid_close"])
+    return float(base["min_close"])
 
 
 def buy_signals(bars: list[HBar], cfg: StrategyConfig) -> list[BuySignal]:
-    """Breakouts of the first volume spike in each consolidation.
+    """按研究脚本找合格买点。同一根买入只留评分最高的盘整。
 
-    The earliest spike whose preceding segment is flat or slightly rising locks
-    the range. Later spikes in that same base do not move the high. A close
-    under the consolidation low cancels the pending setup so a later base can
-    form. A rejected breakout consumes that setup and does not buy.
+    回放时只做最早那笔合格买点；更晚的合格买点要等更早的那笔滚出回看窗口。
+    同一小时有多只币时，调用方按放量倍数从高到低占名额。
     """
     if len(bars) < cfg.consol_min_bars + 1:
         return []
     closes = [bar.close for bar in bars]
     quotes = [bar.quote for bar in bars]
-    signals: list[BuySignal] = []
-    setup: _Setup | None = None
-    for i in range(len(bars)):
-        if setup is None:
-            start = _quiet_start(closes, quotes, i, cfg)
-            if start is None:
-                continue
-            avg = sum(quotes[start:i]) / (i - start)
-            if avg <= 0:
-                continue
-            multiple = quotes[i] / avg
-            if multiple + 1e-12 < cfg.volume_multiple:
-                continue
-            seg_high = max(closes[start:i])
-            seg_low = min(closes[start:i])
-            range_high = max(seg_high, closes[i])
-            start_low = min(seg_low, closes[i])
-            if closes[i] > seg_high + 1e-12:
-                reason = _buy_reject_reason(closes, i, start_low, cfg)
-                signals.append(
-                    BuySignal(
-                        index=i,
-                        close=closes[i],
-                        close_ts=bars[i].close_ts,
-                        multiple=multiple,
-                        range_high=seg_high,
-                        start_low=start_low,
-                        spike_index=i,
-                        accepted=reason is None,
-                        reject_reason=reason,
-                    )
-                )
-                continue
-            setup = _Setup(start, i, range_high, start_low, multiple)
+    valid: list[BuySignal] = []
+    rejected: list[BuySignal] = []
+    for i in range(cfg.consol_min_bars, len(bars)):
+        base = find_base_before(closes, quotes, i, cfg)
+        if not base or base["avg_quote"] <= 0:
             continue
-        if closes[i] < setup.start_low:
-            setup = None
+        multiple = quotes[i] / base["avg_quote"]
+        if multiple < cfg.volume_multiple:
             continue
-        if closes[i] > setup.range_high + 1e-12:
-            reason = _buy_reject_reason(closes, i, setup.start_low, cfg)
-            signals.append(
+        buy_i, reject = resolve_breakout(closes, i, base["max_close"], cfg)
+        if buy_i is None:
+            rejected.append(
                 BuySignal(
                     index=i,
                     close=closes[i],
                     close_ts=bars[i].close_ts,
-                    multiple=setup.multiple,
-                    range_high=setup.range_high,
-                    start_low=setup.start_low,
-                    spike_index=setup.spike,
-                    accepted=reason is None,
-                    reject_reason=reason,
+                    multiple=multiple,
+                    range_high=base["max_close"],
+                    start_low=_reference_price(base),
+                    spike_index=i,
+                    accepted=False,
+                    reject_reason=reject,
+                    score=base["score"],
                 )
             )
-            setup = None
-    return signals
+            continue
+        ref = _reference_price(base)
+        reason = _entry_reject(closes, buy_i, ref, cfg)
+        signal = BuySignal(
+            index=buy_i,
+            close=closes[buy_i],
+            close_ts=bars[buy_i].close_ts,
+            multiple=multiple,
+            range_high=base["max_close"],
+            start_low=ref,
+            spike_index=i,
+            accepted=reason is None,
+            reject_reason=reason,
+            score=base["score"],
+        )
+        if reason:
+            rejected.append(signal)
+        else:
+            valid.append(signal)
+    by_buy: dict[int, BuySignal] = {}
+    for signal in valid:
+        kept = by_buy.get(signal.index)
+        if kept is None or signal.score > kept.score:
+            by_buy[signal.index] = signal
+    chosen = sorted(by_buy.values(), key=lambda item: item.index)
+    # 只交易最早一笔。后面的合格买点留在列表里，但标记为不是本窗口的第一笔。
+    if chosen:
+        earliest = chosen[0].index
+        chosen = [
+            signal if signal.index == earliest else BuySignal(
+                index=signal.index,
+                close=signal.close,
+                close_ts=signal.close_ts,
+                multiple=signal.multiple,
+                range_high=signal.range_high,
+                start_low=signal.start_low,
+                spike_index=signal.spike_index,
+                accepted=False,
+                reject_reason="not_earliest",
+                score=signal.score,
+            )
+            for signal in chosen
+        ]
+    return chosen + rejected
 
 
 def _prefixed(reason: str, partial_done: bool) -> str:
@@ -373,20 +435,29 @@ def _bars_for(history: History, cfg: StrategyConfig, as_of_ms: int | None) -> li
         closed, _in_progress = select_closed_klines(history.klines, exec_ms, as_of_ms, horizon_ms)
         source = closed
     bars: list[HBar] = []
-    for ts, opened, high, low, close, volume in normalize_klines(source):
+    normalized = normalize_klines(source)
+    quote_by_open = {}
+    for row in source:
+        if row and len(row) > 6:
+            try:
+                quote_by_open[int(row[0])] = float(row[6])
+            except (TypeError, ValueError):
+                continue
+    for ts, opened, high, low, close, volume in normalized:
         if ts % exec_ms != 0:
             continue
         bars.append(
-            HBar(
-                open_ts=ts,
-                close_ts=ts + exec_ms,
-                open=opened,
-                high=high,
-                low=low,
-                close=close,
-                volume=volume,
+                HBar(
+                    open_ts=ts,
+                    close_ts=ts + exec_ms,
+                    open=opened,
+                    high=high,
+                    low=low,
+                    close=close,
+                    volume=volume,
+                    quote_volume=quote_by_open.get(ts, 0.0),
+                )
             )
-        )
     return bars
 
 
@@ -408,7 +479,12 @@ def simulate(
     for history in histories:
         bars = _bars_for(history, cfg, as_of_ms)
         signals = [] if asset_block_reason(history, cfg) else buy_signals(bars, cfg)
-        by_index = {sig.index: sig for sig in signals}
+        by_index: dict[int, BuySignal] = {}
+        for sig in signals:
+            prev = by_index.get(sig.index)
+            # 同一根上既有合格又有被拒时，留下合格的那笔。
+            if prev is None or (sig.accepted and not prev.accepted):
+                by_index[sig.index] = sig
         prepared.append((history, bars, by_index))
     times = sorted({bar.close_ts for _h, bars, _s in prepared for bar in bars})
     events: list[dict] = []

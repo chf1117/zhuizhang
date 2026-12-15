@@ -56,9 +56,9 @@ def _run(strategy, closes, volumes, **history):
 
 
 def _entry_then(after: list[float]) -> tuple[list[float], list[float]]:
-    """Flat 99s, a 4x spike that stays inside the base, then a close at 100, then ``after``."""
-    closes = [99.0] * 8 + [99.0, 100.0] + list(after)
-    volumes = [100.0] * 8 + [400.0, 100.0] + [100.0] * len(after)
+    """12 根 99 的横盘，4 倍放量仍收在盘整里，下一根收到 100 买入，然后接 ``after``。"""
+    closes = [99.0] * 12 + [99.0, 100.0] + list(after)
+    volumes = [100.0] * 12 + [400.0, 100.0] + [100.0] * len(after)
     return closes, volumes
 
 
@@ -83,6 +83,12 @@ def test_default_yaml_is_v11():
     assert raw["position_pct"] == pytest.approx(0.05)
     assert raw["max_positions"] == 5
     assert raw["volume_multiple"] == pytest.approx(2)
+    assert raw["consol_min_bars"] == 12
+    assert raw["sideways_amp"] == pytest.approx(0.08)
+    assert raw["mild_up_amp"] == pytest.approx(0.20)
+    assert raw["breakout_follow_bars"] == 12
+    assert raw["setup_lookback"] == "7d"
+    assert raw["min_quote_volume_24h"] == pytest.approx(0)
     assert raw["max_extension_pct"] == pytest.approx(0.25)
     assert raw["max_buy_bar_return"] == pytest.approx(0.15)
     assert raw["breakeven_trigger_pct"] == pytest.approx(0.20)
@@ -110,8 +116,8 @@ def test_position_is_five_percent_and_five_slots(strategy):
     assert size_qty(1000, 1000, 100, cfg) * 100 == pytest.approx(50)
     histories = []
     for i, volume in enumerate((300, 400, 500, 600, 700, 800)):
-        closes = [99.0] * 8 + [99.0, 100.0]
-        volumes = [100.0] * 8 + [float(volume), 100.0]
+        closes = [99.0] * 12 + [99.0, 100.0]
+        volumes = [100.0] * 12 + [float(volume), 100.0]
         histories.append(History(f"n{i}", f"N{i}/USDT", "binance", _rows(closes, volumes)))
     account, events = simulate(histories, cfg)
     opened = _opens(events)
@@ -126,77 +132,69 @@ def test_position_is_five_percent_and_five_slots(strategy):
 
 
 def test_buys_the_first_spike_not_the_one_nearest_the_rally(strategy):
-    closes = [100.0] * 8 + [100.0] + [100.0] * 5 + [100.0, 103.0]
-    volumes = [100.0] * 8 + [400.0] + [100.0] * 5 + [5000.0, 100.0]
-    bars_rows = _rows(closes, volumes)
+    # 12 根横盘后第一次 4 倍放量，下一根就破高。更晚的 50 倍放量不再改买点。
+    closes = [100.0] * 12 + [100.0, 103.0, 100.0]
+    volumes = [100.0] * 12 + [400.0, 100.0, 5000.0]
     account, events = _run(strategy, closes, volumes)
     opened = _opens(events)
     assert len(opened) == 1
     assert opened[0]["entry_price"] == pytest.approx(103)
     assert opened[0]["volume_multiple"] == pytest.approx(4)
-    assert opened[0]["signal_price"] == pytest.approx(103)
-    # The 4x spike, not the later 50x spike.
-    assert opened[0]["spike_close_ts"] == 9 * HOUR_MS
+    assert opened[0]["spike_close_ts"] == 13 * HOUR_MS
     assert "good" in account.positions
 
 
 def test_volume_multiple_threshold_and_large_multiples(strategy):
-    flat = [100.0] * 8
-    no_spike = flat + [100.0, 103.0]
-    volumes = [100.0] * 8 + [199.0, 100.0]
+    no_spike = [100.0] * 12 + [100.0, 103.0]
+    volumes = [100.0] * 12 + [199.0, 100.0]
     account, events = _run(strategy, no_spike, volumes)
     assert _opens(events) == []
     assert account.positions == {}
 
-    exact = [100.0] * 8 + [100.0, 103.0]
-    exact_vol = [100.0] * 8 + [200.0, 100.0]
+    exact = [100.0] * 12 + [100.0, 103.0]
+    exact_vol = [100.0] * 12 + [200.0, 100.0]
     _account, events = _run(strategy, exact, exact_vol)
     assert _opens(events)[0]["volume_multiple"] == pytest.approx(2)
 
-    huge = [100.0] * 8 + [103.0]
-    huge_vol = [100.0] * 8 + [10000.0]
+    huge = [100.0] * 12 + [103.0]
+    huge_vol = [100.0] * 12 + [10000.0]
     _account, events = _run(strategy, huge, huge_vol)
     assert _opens(events)[0]["volume_multiple"] > 50
 
 
 def test_extension_and_buy_bar_filters(strategy):
-    # Segment rises 12% (still 微涨). Breakout to +26% from the low is one bar of ~12.5%.
-    base = [100, 102, 104, 106, 108, 110, 111, 112]
-    too_far = base + [112, 126]
-    vols = [100.0] * 8 + [400.0, 100.0]
+    # 微涨，起点是最低收盘 100。放量收在盘整高点，下一根收到 126，单根涨幅不到 15%，但离起点超过 25%。
+    base = [100, 102, 104, 106, 108, 110, 112, 114, 115, 116, 117, 118]
+    too_far = base + [118, 126]
+    vols = [100.0] * 12 + [400.0, 100.0]
     _account, events = _run(strategy, too_far, vols)
     assert _opens(events) == []
     assert any(event.get("reason") == "extension" for event in events if event["kind"] == "signal")
 
-    exact = base + [112, 125]
+    exact = base + [118, 125]
     _account, events = _run(strategy, exact, vols)
     assert _opens(events)[0]["entry_price"] == pytest.approx(125)
 
-    # Flat base, buy bar close is exactly +15% versus the previous close.
-    banned = [100.0] * 8 + [100.0, 115.0]
-    banned_vol = [100.0] * 8 + [400.0, 100.0]
+    banned = [100.0] * 12 + [100.0, 115.0]
+    banned_vol = [100.0] * 12 + [400.0, 100.0]
     _account, events = _run(strategy, banned, banned_vol)
     assert _opens(events) == []
     assert any(event.get("reason") == "buy_bar_return" for event in events if event["kind"] == "signal")
 
-    allowed = [100.0] * 8 + [100.0, 114.0]
+    allowed = [100.0] * 12 + [100.0, 114.0]
     _account, events = _run(strategy, allowed, banned_vol)
     assert _opens(events)[0]["entry_price"] == pytest.approx(114)
 
 
-def test_steep_or_expanding_volume_is_not_a_base(strategy):
-    rally = [100, 110, 120, 130, 140, 150, 160, 170, 170, 180]
-    vols = [100.0] * 8 + [800.0, 100.0]
-    assert buy_signals_from(rally, vols, strategy) == []
+def test_steep_move_is_not_a_base_and_mild_rise_can_buy(strategy):
+    rally = [100 + i * 10 for i in range(14)]
+    vols = [100.0] * 14
+    assert [sig for sig in buy_signals_from(rally, vols, strategy) if sig.accepted] == []
 
-    rising_vol = [100.0] * 10
-    volumes = [100, 120, 140, 160, 180, 200, 220, 240, 800, 100]
-    assert buy_signals_from(rising_vol, volumes, strategy) == []
-
-    shrinking = [100.0] * 8 + [100.0, 103.0]
-    shrink_vol = [200, 180, 160, 140, 120, 100, 100, 100, 500, 100]
-    signals = buy_signals_from(shrinking, shrink_vol, strategy)
-    assert signals and signals[0].accepted
+    mild = [100, 102, 104, 106, 108, 110, 112, 114, 115, 116, 117, 118, 118, 120]
+    mild_vol = [100.0] * 12 + [400.0, 100.0]
+    signals = [sig for sig in buy_signals_from(mild, mild_vol, strategy) if sig.accepted]
+    assert signals and signals[0].close == pytest.approx(120)
 
 
 def test_blocked_names_are_not_bought(strategy):
@@ -354,10 +352,12 @@ def test_stop_beats_trail_breakeven_and_time(strategy):
 
 def test_no_rebuy_after_exit(strategy):
     # Buy, stop, then a fresh base and breakout. The second signal is ignored.
-    after = [80.0] + [80.0] * 8 + [80.0, 82.0]
-    closes = [99.0] * 8 + [99.0, 100.0] + after
-    volumes = [100.0] * 8 + [400.0, 100.0] + [100.0] * 9 + [400.0, 100.0]
-    assert len([sig for sig in buy_signals_from(closes, volumes, strategy) if sig.accepted]) == 2
+    after = [80.0] + [80.0] * 12 + [80.0, 82.0]
+    closes = [99.0] * 12 + [99.0, 100.0] + after
+    volumes = [100.0] * 12 + [400.0, 100.0] + [100.0] * 13 + [400.0, 100.0]
+    signals = buy_signals_from(closes, volumes, strategy)
+    assert len([sig for sig in signals if sig.accepted]) == 1
+    assert any(sig.reject_reason == "not_earliest" for sig in signals)
     account, events = _run(strategy, closes, volumes)
     assert len(_opens(events)) == 1
     assert _closes(events)[0]["exit_reason"] == STOP_12
@@ -391,9 +391,9 @@ def test_partial_round_trip_is_one_weighted_trade(strategy, tmp_path):
 def test_unfinished_bar_does_not_buy(strategy):
     as_of = int(datetime(2026, 12, 8, 2, 30, tzinfo=SHANGHAI).timestamp() * 1000)
     hour_floor = as_of - (as_of % HOUR_MS)
-    start = hour_floor - 9 * HOUR_MS
-    closes = [99.0] * 8 + [99.0, 110.0]
-    volumes = [100.0] * 8 + [400.0, 100.0]
+    start = hour_floor - 13 * HOUR_MS
+    closes = [99.0] * 12 + [99.0, 110.0]
+    volumes = [100.0] * 12 + [400.0, 100.0]
     rows = _rows(closes, volumes, start)
     old_open = int(datetime(2025, 2, 16, 2, 0, tzinfo=SHANGHAI).timestamp() * 1000)
     rows.append([old_open, 50.0, 50.0, 50.0, 50.0, 1.0])
