@@ -36,15 +36,37 @@ CREATE TABLE IF NOT EXISTS jobs (
 """
 
 
+def connect(path: str | Path) -> sqlite3.Connection:
+    """打开和现货 K 线同一个库。WAL，写锁最多等 30 秒。
+
+    模拟盘和合约采集是两个进程。隔离级别交给调用方自己 BEGIN，避免一个进程先读后写时
+    占着延迟锁，另一个进程的写入互相卡住。
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=30, check_same_thread=False, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
+def immediate(conn: sqlite3.Connection, fn) -> None:
+    """立刻拿写锁，写完就放。另一边碰到锁会等到 busy_timeout，而不是马上失败。"""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        fn()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
 class KlineStore:
     def __init__(self, path: str | Path):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn = connect(self.path)
         self.conn.executescript(_SCHEMA)
-        self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()
@@ -53,22 +75,26 @@ class KlineStore:
         """rows: (open_ts, open, high, low, close, base_volume, quote_volume)。"""
         if not rows:
             return 0
-        self.conn.executemany(
-            """
-            INSERT INTO bars (
-                exchange, symbol, open_ts, open, high, low, close, base_volume, quote_volume
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(exchange, symbol, open_ts) DO UPDATE SET
-                open = excluded.open,
-                high = excluded.high,
-                low = excluded.low,
-                close = excluded.close,
-                base_volume = excluded.base_volume,
-                quote_volume = excluded.quote_volume
-            """,
-            [(exchange, symbol, *row) for row in rows],
-        )
-        self.conn.commit()
+        payload = [(exchange, symbol, *row) for row in rows]
+
+        def write() -> None:
+            self.conn.executemany(
+                """
+                INSERT INTO bars (
+                    exchange, symbol, open_ts, open, high, low, close, base_volume, quote_volume
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(exchange, symbol, open_ts) DO UPDATE SET
+                    open = excluded.open,
+                    high = excluded.high,
+                    low = excluded.low,
+                    close = excluded.close,
+                    base_volume = excluded.base_volume,
+                    quote_volume = excluded.quote_volume
+                """,
+                payload,
+            )
+
+        immediate(self.conn, write)
         return len(rows)
 
     def opens(self, exchange: str, symbol: str) -> list[int]:
@@ -109,37 +135,41 @@ class KlineStore:
         return [dict(row) for row in self.conn.execute(sql, args).fetchall()]
 
     def save_job(self, job: dict) -> None:
-        self.conn.execute(
-            """
-            INSERT INTO jobs (
-                id, status, params_json, created_at, started_at, finished_at,
-                total, done_count, failed, requests, message
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                status = excluded.status,
-                started_at = excluded.started_at,
-                finished_at = excluded.finished_at,
-                total = excluded.total,
-                done_count = excluded.done_count,
-                failed = excluded.failed,
-                requests = excluded.requests,
-                message = excluded.message
-            """,
-            (
-                job["id"],
-                job["status"],
-                json.dumps(job.get("params") or {}, ensure_ascii=False),
-                job.get("created_at") or "",
-                job.get("started_at"),
-                job.get("finished_at"),
-                int(job.get("total") or 0),
-                int(job.get("done_count") or 0),
-                int(job.get("failed") or 0),
-                int(job.get("requests") or 0),
-                job.get("message") or "",
-            ),
+        values = (
+            job["id"],
+            job["status"],
+            json.dumps(job.get("params") or {}, ensure_ascii=False),
+            job.get("created_at") or "",
+            job.get("started_at"),
+            job.get("finished_at"),
+            int(job.get("total") or 0),
+            int(job.get("done_count") or 0),
+            int(job.get("failed") or 0),
+            int(job.get("requests") or 0),
+            job.get("message") or "",
         )
-        self.conn.commit()
+
+        def write() -> None:
+            self.conn.execute(
+                """
+                INSERT INTO jobs (
+                    id, status, params_json, created_at, started_at, finished_at,
+                    total, done_count, failed, requests, message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    status = excluded.status,
+                    started_at = excluded.started_at,
+                    finished_at = excluded.finished_at,
+                    total = excluded.total,
+                    done_count = excluded.done_count,
+                    failed = excluded.failed,
+                    requests = excluded.requests,
+                    message = excluded.message
+                """,
+                values,
+            )
+
+        immediate(self.conn, write)
 
     def job(self, job_id: str) -> dict | None:
         row = self.conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
