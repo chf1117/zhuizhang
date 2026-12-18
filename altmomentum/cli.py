@@ -1,10 +1,11 @@
-"""Command line: paper, backtest, fetch-history, compare, report, resume."""
+"""Command line: paper, backtest, fetch-history, fetch-futures, compare, report, resume."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+import time
 
 from altmomentum.api_server import serve
 from altmomentum.backtest import run_backtest
@@ -54,6 +55,24 @@ def main(argv: list[str] | None = None) -> int:
     fetch.add_argument("--out", default="", help="同时把 K 线写成 JSON 目录。不写则只进 SQLite")
     fetch.add_argument("--max-assets", type=int, default=0, help="只下载前 N 个资产，0 表示全部")
 
+    futures = sub.add_parser("fetch-futures", help="把永续合约数据补进 K 线库。不启动、不改动模拟盘")
+    _add_config_args(futures)
+    futures.add_argument("--exchange", default="", help="只拉 binance 或 bitget")
+    futures.add_argument("--symbol", action="append", default=[], help="只拉这些现货代码，例如 PEPE/USDT。可重复")
+    futures.add_argument("--max-assets", type=int, default=0, help="只处理前 N 个现货，0 表示全部")
+    futures.add_argument("--since", default="", help="回补起点，YYYY-MM-DD 或 ISO-8601。不填则按各接口还能给出的历史")
+    futures.add_argument("--backfill", action="store_true", help="忽略已有进度，把接口允许的区间重拉一遍")
+    futures.add_argument("--loop", action="store_true", help="一直运行，每小时第 5 分钟再拉一轮。启动时先立刻拉一轮")
+
+    export = sub.add_parser("futures-export", help="按小时导出某个现货的成交额、持仓量和其余合约原始值")
+    _add_config_args(export)
+    export.add_argument("--symbol", required=True, help="现货代码，例如 PEPE/USDT")
+    export.add_argument("--exchange", default="", help="库里同一只币有两家时要写明 binance 或 bitget")
+    export.add_argument("--since", default="", help="起点。不填则从 7 天前。日期按 UTC 零点")
+    export.add_argument("--until", default="", help="终点，含这一小时。不填则不设上界")
+    export.add_argument("--out", default="", help="写出的文件。不填则打到标准输出")
+    export.add_argument("--format", choices=("csv", "json"), default="csv")
+
     serve_parser = sub.add_parser("serve", help="本机 HTTP：触发下载、查进度、看 K 线覆盖")
     _add_config_args(serve_parser)
 
@@ -89,6 +108,10 @@ def main(argv: list[str] | None = None) -> int:
             return _backtest(cfg, args)
         if args.command == "fetch-history":
             return _fetch(cfg, args)
+        if args.command == "fetch-futures":
+            return _fetch_futures(cfg, args)
+        if args.command == "futures-export":
+            return _export_futures(cfg, args)
         if args.command == "serve":
             serve(cfg)
             return 0
@@ -191,6 +214,97 @@ def _fetch(cfg, args) -> int:
         flush=True,
     )
     return 1 if stats.failed and stats.bars == 0 else 0
+
+
+def _fetch_futures(cfg, args) -> int:
+    from altmomentum.futures_collect import collect_futures
+    from altmomentum.futures_market import delay_until_next_run
+    from altmomentum.futures_store import FuturesStore
+
+    since_ms = parse_time(args.since) if args.since else None
+    store = FuturesStore(cfg.runtime.kline_db_path)
+    first = True
+    try:
+        while True:
+            try:
+                stats = collect_futures(
+                    cfg,
+                    store,
+                    exchange=args.exchange,
+                    symbols=args.symbol,
+                    max_assets=args.max_assets,
+                    backfill=bool(args.backfill and first),
+                    since_ms=since_ms,
+                )
+            except KeyboardInterrupt:
+                print("已停止合约采集")
+                return 0
+            print(
+                json.dumps(
+                    {
+                        "coins": stats.coins,
+                        "mapped": stats.mapped,
+                        "no_perpetual": stats.no_perpetual,
+                        "requests": stats.requests,
+                        "failed": stats.failed,
+                        "perp_bars": stats.perp_bars,
+                        "metrics": stats.metrics,
+                        "seconds": round(stats.seconds, 3),
+                        "failures": stats.failures,
+                        "warning": stats.warning,
+                        "db": cfg.runtime.kline_db_path,
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+            if not args.loop:
+                return 1 if stats.failed and stats.perp_bars == 0 and stats.metrics == 0 else 0
+            first = False
+            try:
+                time.sleep(delay_until_next_run(int(time.time() * 1000)))
+            except KeyboardInterrupt:
+                print("已停止合约采集")
+                return 0
+    finally:
+        store.close()
+
+
+def _export_futures(cfg, args) -> int:
+    from altmomentum.futures_collect import normalize_symbol
+    from altmomentum.futures_store import FuturesStore, write_aligned
+    from altmomentum.timeutil import HOUR_MS
+
+    symbol = normalize_symbol(args.symbol)
+    store = FuturesStore(cfg.runtime.kline_db_path)
+    try:
+        found = store.exchanges_for_symbol(symbol)
+        if not found:
+            print(f"错误: 库里没有 {symbol}。先运行 fetch-futures。", file=sys.stderr)
+            return 1
+        if args.exchange:
+            exchange = args.exchange.lower()
+            if exchange not in found:
+                print(f"错误: {symbol} 在 {exchange} 没有记录。已有: {', '.join(found)}。", file=sys.stderr)
+                return 1
+        elif len(found) == 1:
+            exchange = found[0]
+        else:
+            print(f"错误: {symbol} 在 {', '.join(found)} 都有记录，请加 --exchange。", file=sys.stderr)
+            return 1
+        since_ms = parse_time(args.since) if args.since else int(time.time() * 1000) - 7 * 24 * HOUR_MS
+        until_ms = parse_time(args.until) if args.until else None
+        rows = store.aligned(exchange, symbol, since_ms=since_ms, until_ms=until_ms)
+    finally:
+        store.close()
+    text = write_aligned(rows, args.out or None, args.format)
+    if args.out:
+        print(f"写出 {len(rows)} 行: {text}")
+    else:
+        sys.stdout.write(text)
+    if not rows:
+        print(f"{exchange} {symbol} 在这个区间没有数据。", file=sys.stderr)
+    return 0
 
 
 def _sweep(args) -> int:

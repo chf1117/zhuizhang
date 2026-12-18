@@ -134,7 +134,7 @@ python -m altmomentum paper --config config/default.yaml --reset-account
 | `logs/altmomentum.jsonl` | 每一行一个 JSON 事件。`ts` 是上海时间。每小时有一条 `cycle`：扫了多少只、请求多少次、失败多少、用了多少秒。 |
 | `logs/paper.out`、`logs/api.out` | `nohup` 的标准输出，不是策略账本。 |
 | `data/altmomentum.sqlite` | 运行、事件、成交、权益曲线，以及纸面账户（含持仓和 `closed_asset_ids`）。 |
-| `data/klines.sqlite` | 1 小时 K 线。主键是交易所、交易对、开盘时间。含成交额。下载任务也记在这里。 |
+| `data/klines.sqlite` | 1 小时现货 K 线，外加合约采集写入的 `contract_map`、`perp_bars`、`futures_metrics`。见 [docs/futures_data.md](docs/futures_data.md)。 |
 | `data/cache/universe.json` | 旧的 CoinGecko 缓存。v1.1 选币不再读它。 |
 | `reports/<run_id>.md` 和 `reports/<run_id>.json` | `report` 或回测写出的摘要。 |
 
@@ -159,6 +159,20 @@ python -m altmomentum report --config config/default.yaml --stdout
 默认文件是 `reports/<run_id>.md`。正文时间都是 Asia/Shanghai，形如 `2026-12-08 13:00 +08`。
 
 通知钩子在 `altmomentum/notify.py`，当前是空函数。
+
+## 合约数据
+
+现货 K 线旁边记永续合约的成交额、持仓量、基差或溢价、资金费率、多空比。和模拟盘是两个进程，买卖规则不动。表结构、单位、能回补多久，写在 [docs/futures_data.md](docs/futures_data.md)。
+
+第一次会把接口还留着的历史补进 `data/klines.sqlite`。之后每小时只补新的。
+
+```bash
+python -m altmomentum fetch-futures --config config/default.yaml
+nohup python -m altmomentum fetch-futures --config config/default.yaml --loop >> logs/futures.out 2>&1 &
+python -m altmomentum futures-export --config config/default.yaml --symbol PEPE/USDT --since 2026-11-18 --out data/export/PEPE_USDT.csv
+```
+
+`--loop` 启动后先跑一轮，再在每小时第 5 分钟跑。不要加 `--backfill`，否则每小时都把历史重拉一遍。
 
 ## 回测
 
