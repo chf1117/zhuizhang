@@ -1,8 +1,9 @@
-# Ubuntu VPS, v1.1 paper trader: docker compose up -d --build
+# Ubuntu VPS: docker compose up -d --build
+# Default service is the independent collector. Paper needs: docker compose --profile paper up -d paper
 # Host timezone can be Asia/Jakarta. The app clock is Asia/Shanghai.
 # Start it on the server yourself: docker compose up -d --build
 services:
-  paper:
+  collect:
     build: .
     restart: unless-stopped
     environment:
@@ -14,7 +15,22 @@ services:
       - ./data:/app/data
       - ./logs:/app/logs
       - ./reports:/app/reports
-    command: ["python", "-m", "altmomentum", "paper", "--config", "config/default.yaml"]
+    command: ["python", "-m", "altmomentum", "collect", "--config", "config/default.yaml", "--loop"]
+
+  paper:
+    profiles: ["paper"]
+    build: .
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Jakarta
+      PYTHONUNBUFFERED: "1"
+      PYTHONIOENCODING: utf-8
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./reports:/app/reports
+    command: ["python", "-m", "altmomentum", "paper", "--config", "config/default.yaml", "--paper"]
 
   backtest:
     profiles: ["backtest"]

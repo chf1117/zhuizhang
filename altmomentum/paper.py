@@ -1,4 +1,7 @@
-"""Long-running paper trader. Public market data only; fills are simulated."""
+"""Optional paper trader. Reads collected 1h bars; does not download market data.
+
+Paper positions stay off unless the caller passes ``paper_enabled=True``.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +10,7 @@ import traceback
 
 from altmomentum.config import AppConfig
 from altmomentum.db import Database, persist_events
-from altmomentum.download import DownloadStats, download_klines, load_eligible
+from altmomentum.download import load_eligible
 from altmomentum.eligible import Eligible
 from altmomentum.exchanges import ticker_gain
 from altmomentum.journal import Journal
@@ -19,7 +22,21 @@ from altmomentum.strategy import History, ohlcv_lookback_bars, simulate
 from altmomentum.timeutil import HOUR_MS, now_shanghai_iso
 
 
-def run_paper(cfg: AppConfig, *, once: bool = False, reset_account: bool = False, name: str = "") -> int:
+def run_paper(
+    cfg: AppConfig,
+    *,
+    once: bool = False,
+    reset_account: bool = False,
+    name: str = "",
+    paper_enabled: bool = False,
+) -> int:
+    if not paper_enabled:
+        print(
+            "纸面持仓默认关闭。独立采集请运行: python -m altmomentum collect --config config/default.yaml --loop\n"
+            "策略分析请运行: python -m altmomentum analyze --strategy v1.1 --store\n"
+            "若要打开 v1.1 纸面持仓，加上 --paper。纸面循环只读本地库，不再自己拉 K 线。"
+        )
+        return 2
     db = Database(cfg.runtime.db_path)
     journal = Journal(cfg.runtime.log_path)
     strategy = cfg.strategy
@@ -117,7 +134,6 @@ def _cycle(cfg, db, journal, account, store: KlineStore, cache: _EligibleCache):
 
     coins = _with_open_positions(cache.coins, account)
     started = time.monotonic()
-    stats = download_klines(cfg, store, coins, tail_only=True) if coins else DownloadStats()
     lookback_ms = ohlcv_lookback_bars(cfg.strategy) * HOUR_MS
     since = latest_close - lookback_ms - HOUR_MS
     histories = []
@@ -143,11 +159,12 @@ def _cycle(cfg, db, journal, account, store: KlineStore, cache: _EligibleCache):
     summary = {
         "coins": len(coins),
         "scanned": len(histories),
-        "requests": stats.requests,
-        "failed": stats.failed,
-        "failures": stats.failures,
-        "bars_written": stats.bars,
+        "requests": 0,
+        "failed": 0,
+        "failures": [],
+        "bars_written": 0,
         "seconds": round(time.monotonic() - started, 3),
+        "source": "kline_store",
         "decision_ts": latest_close,
         "message": "本小时全市场扫描",
     }

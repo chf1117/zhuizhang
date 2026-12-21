@@ -1,13 +1,16 @@
-"""Command line: paper, backtest, fetch-history, compare, report, resume."""
+"""Command line: collect, analyze, paper, backtest, fetch-history, fetch-futures."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+import time
 
+from altmomentum.analyze import format_analysis, run_analysis
 from altmomentum.api_server import serve
 from altmomentum.backtest import run_backtest
+from altmomentum.collector import run_collect
 from altmomentum.config import load_config
 from altmomentum.dataset import load_fixture, load_history_dir, load_kline_store
 from altmomentum.db import Database
@@ -15,6 +18,7 @@ from altmomentum.download import download_klines, load_eligible
 from altmomentum.history import export_store_json
 from altmomentum.kline_store import KlineStore
 from altmomentum.paper import request_resume, run_paper
+from altmomentum.strategies import list_strategies
 from altmomentum.report import (
     build_report,
     compare_runs,
@@ -28,14 +32,35 @@ from altmomentum.timeutil import parse_time
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="altmomentum", description="山寨币短线追涨 v1.1 纸交易与回测")
+    parser = argparse.ArgumentParser(prog="altmomentum", description="独立采集行情，并按策略分析或可选纸面交易")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    paper = sub.add_parser("paper", help="纸面交易（默认，且当前唯一交易模式）")
+    collect = sub.add_parser("collect", help="独立采集现货 1h K 线和永续合约数据。不跑策略")
+    _add_config_args(collect)
+    collect.add_argument("--loop", action="store_true", help="一直运行。启动时先立刻采一轮，之后每小时第 5 分钟再采")
+    collect.add_argument("--days", type=int, default=7, help="现货向前补多少天，默认 7")
+    collect.add_argument("--exchange", default="", help="只拉 binance 或 bitget")
+    collect.add_argument("--symbol", action="append", default=[], help="只拉这些币，例如 BTC/USDT。可重复")
+    collect.add_argument("--max-assets", type=int, default=0, help="只处理前 N 个资产，0 表示全部")
+    collect.add_argument("--spot-only", action="store_true", help="只采现货")
+    collect.add_argument("--futures-only", action="store_true", help="只采合约")
+    collect.add_argument("--since", default="", help="合约回补起点，YYYY-MM-DD 或 ISO-8601")
+    collect.add_argument("--backfill", action="store_true", help="合约忽略已有进度，把接口允许的区间重拉一遍")
+
+    analyze = sub.add_parser("analyze", help="用本地已采集数据做策略分析。不下载，不记纸面仓")
+    _add_config_args(analyze)
+    analyze.add_argument("--strategy", required=True, help="v1.1 或 high-short")
+    analyze.add_argument("--store", action="store_true", help="读本地 K 线库。目前分析只支持这一来源")
+
+    listed = sub.add_parser("strategies", help="列出已登记的策略")
+
+    paper = sub.add_parser("paper", help="可选纸面交易。默认关闭，必须加 --paper 才会记账")
     _add_config_args(paper)
+    paper.add_argument("--paper", action="store_true", help="显式打开纸面持仓。不加则直接退出")
     paper.add_argument("--once", action="store_true", help="只跑一轮循环，用于试运行")
     paper.add_argument("--reset-account", action="store_true", help="丢弃已保存的纸面账户，从配置里的初始权益重开")
     paper.add_argument("--run-name", default="paper")
+    paper.add_argument("--strategy", default="v1.1", help="目前纸面只支持 v1.1")
 
     backtest = sub.add_parser("backtest", help="用 1h K 线重放策略")
     _add_config_args(backtest)
@@ -53,6 +78,24 @@ def main(argv: list[str] | None = None) -> int:
     fetch.add_argument("--symbol", action="append", default=[], help="只拉这些币，例如 BTC/USDT。可重复")
     fetch.add_argument("--out", default="", help="同时把 K 线写成 JSON 目录。不写则只进 SQLite")
     fetch.add_argument("--max-assets", type=int, default=0, help="只下载前 N 个资产，0 表示全部")
+
+    futures = sub.add_parser("fetch-futures", help="只把永续合约数据补进 K 线库。完整采集请用 collect")
+    _add_config_args(futures)
+    futures.add_argument("--exchange", default="", help="只拉 binance 或 bitget")
+    futures.add_argument("--symbol", action="append", default=[], help="只拉这些现货代码，例如 PEPE/USDT。可重复")
+    futures.add_argument("--max-assets", type=int, default=0, help="只处理前 N 个现货，0 表示全部")
+    futures.add_argument("--since", default="", help="回补起点，YYYY-MM-DD 或 ISO-8601。不填则按各接口还能给出的历史")
+    futures.add_argument("--backfill", action="store_true", help="忽略已有进度，把接口允许的区间重拉一遍")
+    futures.add_argument("--loop", action="store_true", help="一直运行，每小时第 5 分钟再拉一轮。启动时先立刻拉一轮")
+
+    export = sub.add_parser("futures-export", help="按小时导出某个现货的成交额、持仓量和其余合约原始值")
+    _add_config_args(export)
+    export.add_argument("--symbol", required=True, help="现货代码，例如 PEPE/USDT")
+    export.add_argument("--exchange", default="", help="库里同一只币有两家时要写明 binance 或 bitget")
+    export.add_argument("--since", default="", help="起点。不填则从 7 天前。日期按 UTC 零点")
+    export.add_argument("--until", default="", help="终点，含这一小时。不填则不设上界")
+    export.add_argument("--out", default="", help="写出的文件。不填则打到标准输出")
+    export.add_argument("--format", choices=("csv", "json"), default="csv")
 
     serve_parser = sub.add_parser("serve", help="本机 HTTP：触发下载、查进度、看 K 线覆盖")
     _add_config_args(serve_parser)
@@ -82,13 +125,48 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "sweep":
             return _sweep(args)
+        if args.command == "strategies":
+            print(json.dumps(list_strategies(), ensure_ascii=False, indent=2))
+            return 0
         cfg = load_config(args.config, args.set)
+        if args.command == "collect":
+            if args.spot_only and args.futures_only:
+                raise ValueError("--spot-only 和 --futures-only 不能一起用")
+            since_ms = parse_time(args.since) if args.since else None
+            return run_collect(
+                cfg,
+                loop=args.loop,
+                days=args.days,
+                exchange=args.exchange,
+                symbols=args.symbol,
+                max_assets=args.max_assets,
+                spot=not args.futures_only,
+                futures=not args.spot_only,
+                backfill=args.backfill,
+                since_ms=since_ms,
+            )
+        if args.command == "analyze":
+            report = run_analysis(cfg, args.strategy)
+            print(format_analysis(report))
+            return 0
         if args.command == "paper":
-            return run_paper(cfg, once=args.once, reset_account=args.reset_account, name=args.run_name)
+            if args.strategy not in {"v1.1", "v11"}:
+                raise ValueError("纸面交易目前只支持 v1.1")
+            return run_paper(
+                cfg,
+                once=args.once,
+                reset_account=args.reset_account,
+                name=args.run_name,
+                paper_enabled=args.paper,
+            )
         if args.command == "backtest":
             return _backtest(cfg, args)
         if args.command == "fetch-history":
             return _fetch(cfg, args)
+        if args.command == "fetch-futures":
+            return _fetch_futures(cfg, args)
+        if args.command == "futures-export":
+            return _export_futures(cfg, args)
         if args.command == "serve":
             serve(cfg)
             return 0
@@ -191,6 +269,97 @@ def _fetch(cfg, args) -> int:
         flush=True,
     )
     return 1 if stats.failed and stats.bars == 0 else 0
+
+
+def _fetch_futures(cfg, args) -> int:
+    from altmomentum.futures_collect import collect_futures
+    from altmomentum.futures_market import delay_until_next_run
+    from altmomentum.futures_store import FuturesStore
+
+    since_ms = parse_time(args.since) if args.since else None
+    store = FuturesStore(cfg.runtime.kline_db_path)
+    first = True
+    try:
+        while True:
+            try:
+                stats = collect_futures(
+                    cfg,
+                    store,
+                    exchange=args.exchange,
+                    symbols=args.symbol,
+                    max_assets=args.max_assets,
+                    backfill=bool(args.backfill and first),
+                    since_ms=since_ms,
+                )
+            except KeyboardInterrupt:
+                print("已停止合约采集")
+                return 0
+            print(
+                json.dumps(
+                    {
+                        "coins": stats.coins,
+                        "mapped": stats.mapped,
+                        "no_perpetual": stats.no_perpetual,
+                        "requests": stats.requests,
+                        "failed": stats.failed,
+                        "perp_bars": stats.perp_bars,
+                        "metrics": stats.metrics,
+                        "seconds": round(stats.seconds, 3),
+                        "failures": stats.failures,
+                        "warning": stats.warning,
+                        "db": cfg.runtime.kline_db_path,
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+            if not args.loop:
+                return 1 if stats.failed and stats.perp_bars == 0 and stats.metrics == 0 else 0
+            first = False
+            try:
+                time.sleep(delay_until_next_run(int(time.time() * 1000)))
+            except KeyboardInterrupt:
+                print("已停止合约采集")
+                return 0
+    finally:
+        store.close()
+
+
+def _export_futures(cfg, args) -> int:
+    from altmomentum.futures_collect import normalize_symbol
+    from altmomentum.futures_store import FuturesStore, write_aligned
+    from altmomentum.timeutil import HOUR_MS
+
+    symbol = normalize_symbol(args.symbol)
+    store = FuturesStore(cfg.runtime.kline_db_path)
+    try:
+        found = store.exchanges_for_symbol(symbol)
+        if not found:
+            print(f"错误: 库里没有 {symbol}。先运行 collect 或 fetch-futures。", file=sys.stderr)
+            return 1
+        if args.exchange:
+            exchange = args.exchange.lower()
+            if exchange not in found:
+                print(f"错误: {symbol} 在 {exchange} 没有记录。已有: {', '.join(found)}。", file=sys.stderr)
+                return 1
+        elif len(found) == 1:
+            exchange = found[0]
+        else:
+            print(f"错误: {symbol} 在 {', '.join(found)} 都有记录，请加 --exchange。", file=sys.stderr)
+            return 1
+        since_ms = parse_time(args.since) if args.since else int(time.time() * 1000) - 7 * 24 * HOUR_MS
+        until_ms = parse_time(args.until) if args.until else None
+        rows = store.aligned(exchange, symbol, since_ms=since_ms, until_ms=until_ms)
+    finally:
+        store.close()
+    text = write_aligned(rows, args.out or None, args.format)
+    if args.out:
+        print(f"写出 {len(rows)} 行: {text}")
+    else:
+        sys.stdout.write(text)
+    if not rows:
+        print(f"{exchange} {symbol} 在这个区间没有数据。", file=sys.stderr)
+    return 0
 
 
 def _sweep(args) -> int:

@@ -219,11 +219,13 @@ def _reference_price(base: dict) -> float:
     return float(base["min_close"])
 
 
-def buy_signals(bars: list[HBar], cfg: StrategyConfig) -> list[BuySignal]:
+def buy_signals(bars: list[HBar], cfg: StrategyConfig, *, first_only: bool = True) -> list[BuySignal]:
     """按研究脚本找合格买点。同一根买入只留评分最高的盘整。
 
     回放时只做最早那笔合格买点；更晚的合格买点要等更早的那笔滚出回看窗口。
     同一小时有多只币时，调用方按放量倍数从高到低占名额。
+    分析模式把 ``first_only`` 设为 False，按时间顺序收下每一笔合格买点；
+    同一币上一笔还没平仓时，调用方自己跳过。
     """
     if len(bars) < cfg.consol_min_bars + 1:
         return []
@@ -280,7 +282,7 @@ def buy_signals(bars: list[HBar], cfg: StrategyConfig) -> list[BuySignal]:
             by_buy[signal.index] = signal
     chosen = sorted(by_buy.values(), key=lambda item: item.index)
     # 只交易最早一笔。后面的合格买点留在列表里，但标记为不是本窗口的第一笔。
-    if chosen:
+    if first_only and chosen:
         earliest = chosen[0].index
         chosen = [
             signal if signal.index == earliest else BuySignal(

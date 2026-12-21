@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "altmomentum"
 version = "0.1.0"
-description = "Paper trader and backtest for the v1.1 short-term altcoin breakout strategy."
+description = "Independent spot and futures collection, strategy analysis, and optional paper trading."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

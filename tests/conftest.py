@@ -24,5 +24,6 @@ def app_config(tmp_path):
             f"report_dir={tmp_path / 'reports'}",
             f"cache_dir={tmp_path / 'cache'}",
             f"history_dir={tmp_path / 'history'}",
+            f"kline_db_path={tmp_path / 'klines.sqlite'}",
         ],
     )

@@ -1,7 +1,9 @@
-"""v1.1 short-term altcoin paper trader and backtest.
+"""Independent market-data collection, strategy analysis, and optional paper trading.
 
-Live rules are in ``docs/strategy_rules.md``. The 2026-12-07 breakout machine
-is kept in ``altmomentum.legacy_breakout`` and is not what paper trading runs.
+Spot and futures collection runs in ``collect``. Strategies read the local store.
+Paper positions stay off unless ``paper --paper`` is passed. v1.1 rules are in
+``docs/strategy_v1.1.md``. The 2026-12-07 breakout machine is kept in
+``altmomentum.legacy_breakout``.
 """
 
 __version__ = "0.1.0"
