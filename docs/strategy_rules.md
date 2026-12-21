@@ -1,6 +1,6 @@
 # v1.1 已实现的规则
 
-确认日期 2026-12-14（上海）。纸交易和回测默认跑这一套。参数在 `config/default.yaml`，`strategy_id: v1.1`。
+确认日期 2026-12-14（上海）。参数在 `config/default.yaml`，`strategy_id: v1.1`。分析入口和采集方式见 [strategy_v1.1.md](strategy_v1.1.md)。纸面持仓默认关闭；打开后仍跑这一套买卖和 5% / 5 只仓位。
 
 2026-12-07 的突破状态机还在，但纸交易不再调用它：代码 `altmomentum/legacy_breakout.py`，说明 [legacy_breakout_rules.md](legacy_breakout_rules.md)，参数 `config/legacy/breakout.yaml`。
 
